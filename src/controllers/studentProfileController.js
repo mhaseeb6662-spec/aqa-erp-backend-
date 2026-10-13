@@ -3,6 +3,7 @@ const ParentProfile = require('../models/ParentProfile');
 const Branch = require('../models/Branch');
 const Program = require('../models/Program');
 const User = require('../models/User');
+const Customer = require('../models/Customer');
 const Role = require('../models/Role');
 const AppError = require('../utils/appError');
 
@@ -383,6 +384,28 @@ exports.migrateStudents = async (req, res, next) => {
             { user: parentUserId },
             { $addToSet: { children: studentUser._id } }
           );
+        }
+
+        // 11. Sync into CRM Customer collection so student appears in Students list
+        try {
+          await Customer.create({
+            fullName: fullName.trim(),
+            email: (studentEmail || '').trim().toLowerCase(),
+            phone: (phone || parentPhone || emergencyPhone || 'N/A').trim(),
+            dateOfBirth: parsedDob,
+            gender: ['Male', 'Female', 'Other', 'Prefer not to say'].includes(gender) ? gender : 'Prefer not to say',
+            parentFullName: (parentName || '').trim(),
+            parentEmail: (parentEmail || '').trim().toLowerCase(),
+            parentPhone: (parentPhone || '').trim(),
+            parentRelationship: 'Guardian',
+            branch: branchId,
+            source: 'Migrated',
+            conversionNote: studentCode ? `Student Code: ${studentCode}` : '',
+            notes: studentCode ? `Migrated Student Profile. Student Code: ${studentCode}` : 'Migrated Student Profile',
+            convertedAt: new Date(),
+          });
+        } catch (custErr) {
+          console.warn('Customer record sync note:', custErr.message);
         }
 
         summary.importedCount++;
