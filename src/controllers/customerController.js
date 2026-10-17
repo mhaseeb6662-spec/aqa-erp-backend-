@@ -283,6 +283,44 @@ exports.updateCustomer = catchAsync(async (req, res, next) => {
     runValidators: true,
   }).populate('assignedTo', 'fullName email').populate('branch', 'name code city');
 
+  // Also sync to User and StudentProfile if matched
+  try {
+    const sEmail = (customer.email || '').trim().toLowerCase();
+    const query = sEmail ? { $or: [{ email: sEmail }, { phone: customer.phone }] } : { phone: customer.phone };
+    const matchedUser = await User.findOne(query);
+    if (matchedUser) {
+      if (customer.fullName) matchedUser.fullName = customer.fullName;
+      if (customer.phone) matchedUser.phone = customer.phone;
+      if (sEmail) matchedUser.email = sEmail;
+      if (customer.branch) matchedUser.branch = customer.branch;
+      await matchedUser.save();
+
+      await StudentProfile.findOneAndUpdate(
+        { user: matchedUser._id },
+        {
+          $set: {
+            firstName: customer.firstName || (customer.fullName ? customer.fullName.split(' ')[0] : ''),
+            lastName: customer.lastName || (customer.fullName ? customer.fullName.split(' ').slice(1).join(' ') : ''),
+            dateOfBirth: customer.dateOfBirth,
+            gender: customer.gender,
+            nationality: customer.nationality,
+            streetAddress: customer.streetAddress,
+            city: customer.city,
+            country: customer.country,
+            hasBehaviouralNeeds: customer.hasBehaviouralNeeds,
+            behaviouralNeedsDetails: customer.behaviouralNeedsDetails,
+            socialMediaConsent: customer.socialMediaConsent,
+            emiratesIdUrl: customer.emiratesIdUrl,
+            emiratesIdMetadata: customer.emiratesIdMetadata,
+            primaryBranch: customer.branch,
+          }
+        }
+      );
+    }
+  } catch (syncErr) {
+    console.warn('StudentProfile sync warning on updateCustomer:', syncErr);
+  }
+
   return sendResponse(res, 200, 'Customer updated successfully.', customer);
 });
 
