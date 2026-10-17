@@ -1429,10 +1429,28 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
     });
     // --- End Graph Data Calculation ---
 
-    // --- Monthly Statement (YTD) Trend Calculation ---
+    // --- Monthly Statement & Period Trend Calculation ---
     const targetYear = req.query.year ? parseInt(req.query.year) : new Date().getFullYear();
-    const startOfYear = new Date(`${targetYear}-01-01T00:00:00.000Z`);
-    const endOfYear = new Date(`${targetYear}-12-31T23:59:59.999Z`);
+    let periodStart = new Date(`${targetYear}-01-01T00:00:00.000Z`);
+    let periodEnd = new Date(`${targetYear}-12-31T23:59:59.999Z`);
+    let isCustomRange = false;
+
+    if (req.query.startDate && req.query.endDate) {
+      const startParts = String(req.query.startDate).split('-');
+      const endParts = String(req.query.endDate).split('-');
+      if (startParts.length === 3 && endParts.length === 3) {
+        const sY = parseInt(startParts[0]);
+        const sM = parseInt(startParts[1]) - 1;
+        const sD = parseInt(startParts[2]);
+        const eY = parseInt(endParts[0]);
+        const eM = parseInt(endParts[1]) - 1;
+        const eD = parseInt(endParts[2]);
+
+        periodStart = new Date(Date.UTC(sY, sM, sD, 0, 0, 0, 0));
+        periodEnd = new Date(Date.UTC(eY, eM, eD, 23, 59, 59, 999));
+        isCustomRange = true;
+      }
+    }
 
     // Optional branch filter
     const branchFilter = req.query.branch ? { branch: req.query.branch } : {};
@@ -1443,8 +1461,8 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
           $match: {
             status: { $in: ['Completed', 'Partially Refunded', 'Refunded'] },
             $or: [
-              { paidAt: { $gte: startOfYear, $lte: endOfYear } },
-              { createdAt: { $gte: startOfYear, $lte: endOfYear } },
+              { paidAt: { $gte: periodStart, $lte: periodEnd } },
+              { createdAt: { $gte: periodStart, $lte: periodEnd } },
             ],
           },
         },
@@ -1460,8 +1478,8 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
           $match: {
             status: 'Processed',
             $or: [
-              { processedAt: { $gte: startOfYear, $lte: endOfYear } },
-              { createdAt: { $gte: startOfYear, $lte: endOfYear } },
+              { processedAt: { $gte: periodStart, $lte: periodEnd } },
+              { createdAt: { $gte: periodStart, $lte: periodEnd } },
             ],
           },
         },
@@ -1473,7 +1491,7 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         },
       ]),
       FuelLog.aggregate([
-        { $match: { createdAt: { $gte: startOfYear, $lte: endOfYear } } },
+        { $match: { createdAt: { $gte: periodStart, $lte: periodEnd } } },
         {
           $group: {
             _id: { $dateToString: { format: '%Y-%m', date: '$createdAt', timezone } },
@@ -1485,8 +1503,8 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         {
           $match: {
             $or: [
-              { completionDate: { $gte: startOfYear, $lte: endOfYear } },
-              { createdAt: { $gte: startOfYear, $lte: endOfYear } },
+              { completionDate: { $gte: periodStart, $lte: periodEnd } },
+              { createdAt: { $gte: periodStart, $lte: periodEnd } },
             ],
           },
         },
@@ -1502,7 +1520,7 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         {
           $match: {
             ...branchFilter,
-            createdAt: { $gte: startOfYear, $lte: endOfYear },
+            createdAt: { $gte: periodStart, $lte: periodEnd },
           },
         },
         {
@@ -1519,8 +1537,8 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
           $match: {
             status: 'Completed',
             $or: [
-              { paidAt: { $gte: startOfYear, $lte: endOfYear } },
-              { createdAt: { $gte: startOfYear, $lte: endOfYear } },
+              { paidAt: { $gte: periodStart, $lte: periodEnd } },
+              { createdAt: { $gte: periodStart, $lte: periodEnd } },
             ],
           },
         },
@@ -1536,7 +1554,7 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         {
           $match: {
             ...branchFilter,
-            createdAt: { $gte: startOfYear, $lte: endOfYear },
+            createdAt: { $gte: periodStart, $lte: periodEnd },
           },
         },
         {
@@ -1557,14 +1575,27 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
     const yMaintMap = new Map(yearlyMaintenance.map((m) => [m._id, m.maintenanceCost]));
 
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const currentMonthIdx = new Date().getMonth();
     const monthlyTrend = [];
 
-    // Provide full year by default so executive statements show all 12 months cleanly
-    const maxMonths = 12;
+    const startY = periodStart.getUTCFullYear();
+    const startM = periodStart.getUTCMonth();
+    const endY = periodEnd.getUTCFullYear();
+    const endM = periodEnd.getUTCMonth();
 
-    for (let m = 0; m < maxMonths; m++) {
-      const monthKey = `${targetYear}-${String(m + 1).padStart(2, '0')}`;
+    const monthsToIterate = [];
+    let curY = startY;
+    let curM = startM;
+    while (curY < endY || (curY === endY && curM <= endM)) {
+      monthsToIterate.push({ year: curY, monthIndex: curM + 1, monthName: monthNames[curM] });
+      curM++;
+      if (curM > 11) {
+        curM = 0;
+        curY++;
+      }
+    }
+
+    for (const item of monthsToIterate) {
+      const monthKey = `${item.year}-${String(item.monthIndex).padStart(2, '0')}`;
       const rev = Math.round((yPayMap.get(monthKey) || 0) * 100) / 100;
       const ref = Math.round((yRefMap.get(monthKey) || 0) * 100) / 100;
       const fuel = Math.round((yFuelMap.get(monthKey) || 0) * 100) / 100;
@@ -1578,10 +1609,11 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
       const vatAmount = Math.round(rev * 0.05 * 100) / 100;
 
       monthlyTrend.push({
-        month: monthNames[m],
-        monthName: `${monthNames[m]} ${targetYear}`,
+        month: item.monthName,
+        monthName: `${item.monthName} ${item.year}`,
         period: monthKey,
-        monthIndex: m + 1,
+        year: item.year,
+        monthIndex: item.monthIndex,
         revenue: rev,
         expenses: exp,
         operatingCosts: exp,
@@ -1663,8 +1695,14 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         overdueCount,
         trendData,
         monthlyTrend,
+        isCustomRange,
+        startDate: periodStart.toISOString().split('T')[0],
+        endDate: periodEnd.toISOString().split('T')[0],
         ytdSummary: {
           year: targetYear,
+          isCustomRange,
+          startDate: periodStart.toISOString().split('T')[0],
+          endDate: periodEnd.toISOString().split('T')[0],
           grossRevenue: ytdGrossRevenue,
           operatingCosts: ytdOperatingCosts,
           netIncome: ytdNetIncome,
