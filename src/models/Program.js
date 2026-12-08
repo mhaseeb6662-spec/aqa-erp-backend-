@@ -90,4 +90,11 @@ const programSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+programSchema.index({ createdAt: -1 });
+programSchema.index({ status: 1, createdAt: -1 });
+programSchema.index({ category: 1, createdAt: -1 });
+programSchema.index({ level: 1, createdAt: -1 });
+programSchema.index({ branches: 1, createdAt: -1 });
+
 module.exports = mongoose.model('Program', programSchema);
+

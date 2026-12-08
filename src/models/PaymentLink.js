@@ -60,7 +60,7 @@ const paymentLinkSchema = new mongoose.Schema(
 // in a later phase without touching the rest of the CRM.
 paymentLinkSchema.pre('save', function buildUrl(next) {
   if (!this.url) {
-    const base = process.env.PAYMENT_LINK_BASE_URL || 'https://pay.aquafishingacademy.com/l';
+    const base = process.env.PAYMENT_LINK_BASE_URL || 'https://aquafishinghub.com/l';
     this.url = `${base}/${this.token}`;
   }
   next();

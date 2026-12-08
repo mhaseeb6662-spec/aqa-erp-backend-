@@ -43,6 +43,7 @@ const POPULATE_FIELDS = [
   { path: 'createdBy', select: 'fullName email' },
   { path: 'registrations.lead', select: 'fullName phone email source stage' },
   { path: 'registrations.student', select: 'fullName phone email' },
+  { path: 'registrations.invoice', select: 'invoiceNumber totalAmount amountPaid balanceDue status dueDate' },
 ];
 
 const CATEGORY_COLOR_MAP = {
@@ -92,6 +93,102 @@ const parseUtcDate = (value) => {
 };
 
 /**
+ * Ensures an active official Invoice exists for a student enrolled in a program via Calendar.
+ * If one does not exist, it creates a new invoice with 5% VAT and Net 15 Days payment terms.
+ */
+async function ensureRegistrationInvoice({ eventId, registration, studentId, program, branchId, actorId }) {
+  if (!studentId || !program || !program._id) return null;
+
+  // 1. If registration already has an invoice ID, check it
+  if (registration && registration.invoice) {
+    const invId = registration.invoice._id || registration.invoice;
+    const existing = await Invoice.findById(invId).lean();
+    if (existing && existing.status !== 'Cancelled') {
+      return existing;
+    }
+  }
+
+  // 2. Check if an active invoice for this student and program already exists
+  const existingInv = await Invoice.findOne({
+    $or: [{ student: studentId }, { customer: studentId }],
+    program: program._id,
+    status: { $nin: ['Cancelled'] },
+  }).sort({ createdAt: -1 });
+
+  if (existingInv) {
+    if (registration) {
+      registration.invoice = existingInv._id;
+      registration.paymentStatus = existingInv.status === 'Paid' ? 'Paid' : 'Invoiced';
+    }
+    return existingInv;
+  }
+
+  // 3. Resolve student customer record
+  const studentDoc = await Customer.findById(studentId);
+  if (!studentDoc) return null;
+
+  // Generate unique invoice number: INV-XXXXXX
+  let invoiceNumber = '';
+  let exists = true;
+  while (exists) {
+    const randomSuffix = Math.floor(100000 + Math.random() * 900000);
+    invoiceNumber = `INV-${randomSuffix}`;
+    exists = await Invoice.findOne({ invoiceNumber });
+  }
+
+  const unitPrice = Math.max(0, Number(program.price) || 0);
+  const taxRate = 5; // standard UAE VAT
+  const taxAmount = Math.round(((unitPrice * taxRate) / 100) * 100) / 100;
+  const totalAmount = unitPrice + taxAmount;
+
+  const eventTitle = (eventId && (eventId.title || (typeof eventId === 'object' && eventId.title))) || 'Program Enrollment';
+
+  const newInvoice = await Invoice.create({
+    invoiceNumber,
+    customer: studentDoc._id,
+    student: studentDoc._id,
+    invoicedBy: actorId || null,
+    program: program._id,
+    branch: branchId || (eventId && eventId.branch ? (eventId.branch._id || eventId.branch) : null) || studentDoc.branch || null,
+    lineItems: [
+      {
+        item: program.title || 'Academy Program',
+        description: `Enrollment in ${program.title} (${eventTitle})`,
+        quantity: 1,
+        unitPrice,
+        amount: unitPrice,
+        discount: { type: 'fixed', value: 0, amount: 0 },
+        taxRate,
+        taxAmount,
+        program: program._id,
+      },
+    ],
+    subtotal: unitPrice,
+    totalExcludingTax: unitPrice,
+    taxRate,
+    taxAmount,
+    discount: 0,
+    roundingAdjustment: 0,
+    totalAmount,
+    balanceDue: totalAmount,
+    amountPaid: 0,
+    status: 'Sent',
+    issuedDate: new Date(),
+    dueDate: new Date(Date.now() + 15 * 86400000), // Net 15 days
+    paymentTerms: 'Net 15 Days',
+    notes: `Invoice automatically generated for ${program.title} enrollment via Calendar Schedule.`,
+    createdBy: actorId || null,
+  });
+
+  if (registration) {
+    registration.invoice = newInvoice._id;
+    registration.paymentStatus = 'Invoiced';
+  }
+
+  return newInvoice;
+}
+
+/**
  * Helper to enrich calendar events with:
  * 1. Matching Program data and Color Theme
  * 2. Automated Financial / Invoice / Payment calculations
@@ -116,9 +213,10 @@ const enrichEventsWithFinancials = async (events) => {
     }
   });
 
-  // 2. Collect all student/customer/lead IDs to batch query Invoices & Bookings
+  // 2. Collect all student/customer/lead IDs and invoice IDs
   const studentIds = new Set();
   const leadIds = new Set();
+  const invoiceIds = new Set();
 
   events.forEach((ev) => {
     if (ev.student) studentIds.add(String(ev.student._id || ev.student));
@@ -127,16 +225,20 @@ const enrichEventsWithFinancials = async (events) => {
       ev.registrations.forEach((r) => {
         if (r.student) studentIds.add(String(r.student._id || r.student));
         if (r.lead) leadIds.add(String(r.lead._id || r.lead));
+        if (r.invoice) invoiceIds.add(String(r.invoice._id || r.invoice));
       });
     }
   });
 
-  // Query Invoices for all involved students / customers
+  // Query Invoices for all involved students / customers / linked registrations
   const invoiceQuery = [];
   if (studentIds.size > 0) {
     const sIdList = Array.from(studentIds);
     invoiceQuery.push({ student: { $in: sIdList } });
     invoiceQuery.push({ customer: { $in: sIdList } });
+  }
+  if (invoiceIds.size > 0) {
+    invoiceQuery.push({ _id: { $in: Array.from(invoiceIds) } });
   }
 
   let invoices = [];
@@ -146,170 +248,247 @@ const enrichEventsWithFinancials = async (events) => {
       .lean();
   }
 
-  // Map invoices by student and program/booking
+  // Map invoices by ID and by student
+  const invoiceById = new Map();
   const invoicesByStudent = new Map();
   invoices.forEach((inv) => {
-    const sKey = String(inv.student || inv.customer);
-    if (!invoicesByStudent.has(sKey)) invoicesByStudent.set(sKey, []);
-    invoicesByStudent.get(sKey).push(inv);
+    invoiceById.set(String(inv._id), inv);
+    if (inv.student) {
+      const sKey = String(inv.student);
+      if (!invoicesByStudent.has(sKey)) invoicesByStudent.set(sKey, []);
+      invoicesByStudent.get(sKey).push(inv);
+    }
+    if (inv.customer) {
+      const cKey = String(inv.customer);
+      if (!invoicesByStudent.has(cKey)) invoicesByStudent.set(cKey, []);
+      if (!invoicesByStudent.get(cKey).some((i) => String(i._id) === String(inv._id))) {
+        invoicesByStudent.get(cKey).push(inv);
+      }
+    }
   });
 
   // 3. Process each event
-  const enriched = events.map((eventObj) => {
-    const ev = eventObj.toObject ? eventObj.toObject() : { ...eventObj };
+  const enriched = await Promise.all(
+    events.map(async (eventObj) => {
+      const ev = eventObj.toObject ? eventObj.toObject() : { ...eventObj };
 
-    // Resolve Program
-    let matchedProgram = null;
-    if (ev.program) {
-      matchedProgram = typeof ev.program === 'object' ? ev.program : programMapById.get(String(ev.program));
-    }
-
-    const programCategory = matchedProgram?.category || 'Fishing Essentials';
-    const baseColor = getCategoryColor(programCategory, matchedProgram?.calendarColor);
-    const calendarColor = ev.calendarColor || baseColor;
-
-    ev.programDetails = {
-      _id: matchedProgram?._id || null,
-      title: matchedProgram?.title || ev.title || 'Academy Program',
-      code: matchedProgram?.code || 'PROG',
-      category: programCategory,
-      level: matchedProgram?.level || 'All Levels',
-      calendarColor,
-      price: matchedProgram?.price || 0,
-      durationWeeks: matchedProgram?.durationWeeks || 4,
-      sessionsCount: matchedProgram?.sessionsCount || 8,
-    };
-
-    // Calculate duration in hours
-    let durationMinutes = 120; // default 2 hours
-    if (ev.startTime && ev.endTime) {
-      const [sh, sm] = ev.startTime.split(':').map(Number);
-      const [eh, em] = ev.endTime.split(':').map(Number);
-      if (!isNaN(sh) && !isNaN(eh)) {
-        durationMinutes = (eh * 60 + (em || 0)) - (sh * 60 + (sm || 0));
-        if (durationMinutes <= 0) durationMinutes = 120;
+      // Resolve Program
+      let matchedProgram = null;
+      if (ev.program) {
+        matchedProgram =
+          typeof ev.program === 'object' && ev.program._id
+            ? programMapById.get(String(ev.program._id)) || ev.program
+            : programMapById.get(String(ev.program));
       }
-    }
-    const durationHours = Math.round((durationMinutes / 60) * 10) / 10;
-    ev.duration = `${durationHours}h`;
 
-    // Process Registrations & Automated Invoice / Payment Status
-    const regs = Array.isArray(ev.registrations) ? ev.registrations : [];
-    let paidCount = 0;
-    let partiallyPaidCount = 0;
-    let overdueCount = 0;
-    let invoicedCount = 0;
-    let pendingCount = 0;
-    let totalCollected = 0;
-    let totalOutstanding = 0;
-
-    const enrichedRegistrations = regs.map((reg) => {
-      const regObj = { ...reg };
-      const sId = reg.student?._id ? String(reg.student._id) : (reg.student ? String(reg.student) : null);
-      let regInvoice = null;
-
-      if (sId && invoicesByStudent.has(sId)) {
-        const candidateInvoices = invoicesByStudent.get(sId);
-        // Find exact invoice for this program or recent invoice
-        if (matchedProgram) {
-          regInvoice = candidateInvoices.find((inv) => String(inv.program) === String(matchedProgram._id));
-        }
-        if (!regInvoice && candidateInvoices.length > 0) {
-          regInvoice = candidateInvoices[0];
+      if (!matchedProgram && ev.title) {
+        const cleanTitle = String(ev.title).toLowerCase().trim();
+        matchedProgram = programMapByTitle.get(cleanTitle);
+        if (!matchedProgram) {
+          matchedProgram = allPrograms.find((p) => {
+            const pTitle = (p.title || '').toLowerCase().trim();
+            if (!pTitle) return false;
+            const pBase = pTitle.replace(/\s*program\s*/gi, '').trim();
+            const evBase = cleanTitle.replace(/\s*(day\s*\d+|session\s*\d+|\(.*\))\s*/gi, '').trim();
+            return cleanTitle.includes(pTitle) || (pBase && cleanTitle.includes(pBase)) || (evBase && pTitle.includes(evBase));
+          });
         }
       }
 
-      // Automated Payment Calculation
-      let autoPaymentStatus = 'Pending';
-      const now = new Date();
+      const programCategory = matchedProgram?.category || 'Fishing Essentials';
+      const resolvedColor = (ev.calendarColor || matchedProgram?.calendarColor || '').toLowerCase().trim();
+      const baseColor = resolvedColor || getCategoryColor(programCategory, matchedProgram?.calendarColor);
+      const calendarColor = baseColor || 'blue';
 
-      if (regInvoice) {
-        regObj.invoice = {
-          _id: regInvoice._id,
-          invoiceNumber: regInvoice.invoiceNumber,
-          totalAmount: regInvoice.totalAmount,
-          amountPaid: regInvoice.amountPaid,
-          balanceDue: regInvoice.balanceDue,
-          status: regInvoice.status,
-          dueDate: regInvoice.dueDate,
-        };
-        totalCollected += regInvoice.amountPaid || 0;
-        totalOutstanding += regInvoice.balanceDue || 0;
+      ev.calendarColor = calendarColor;
+      if (matchedProgram && !ev.program) {
+        ev.program = matchedProgram._id;
+      }
 
-        if (regInvoice.status === 'Refunded') {
-          autoPaymentStatus = 'Refunded';
-        } else if (regInvoice.status === 'Partially Refunded') {
-          autoPaymentStatus = 'Partially Refunded';
-        } else if (regInvoice.status === 'Paid' || regInvoice.balanceDue <= 0) {
-          autoPaymentStatus = 'Paid';
-        } else if (regInvoice.status === 'Partially Paid' || (regInvoice.amountPaid > 0 && regInvoice.balanceDue > 0)) {
-          autoPaymentStatus = 'Partially Paid';
-        } else if (regInvoice.status === 'Overdue' || (regInvoice.dueDate && new Date(regInvoice.dueDate) < now && regInvoice.balanceDue > 0)) {
-          autoPaymentStatus = 'Overdue';
-        } else if (regInvoice.status === 'Cancelled') {
-          autoPaymentStatus = 'Cancelled';
-        } else {
-          autoPaymentStatus = 'Invoiced';
+      ev.programDetails = {
+        _id: matchedProgram?._id || null,
+        title: matchedProgram?.title || ev.title || 'Academy Program',
+        code: matchedProgram?.code || 'PROG',
+        category: programCategory,
+        level: matchedProgram?.level || 'All Levels',
+        calendarColor,
+        price: matchedProgram?.price || 0,
+        durationWeeks: matchedProgram?.durationWeeks || 4,
+        sessionsCount: matchedProgram?.sessionsCount || 8,
+      };
+
+      // Calculate duration in hours
+      let durationMinutes = 120; // default 2 hours
+      if (ev.startTime && ev.endTime) {
+        const [sh, sm] = ev.startTime.split(':').map(Number);
+        const [eh, em] = ev.endTime.split(':').map(Number);
+        if (!isNaN(sh) && !isNaN(eh)) {
+          durationMinutes = eh * 60 + (em || 0) - (sh * 60 + (sm || 0));
+          if (durationMinutes <= 0) durationMinutes = 120;
         }
-      } else if (reg.paymentStatus === 'Paid') {
-        autoPaymentStatus = 'Paid';
+      }
+      const durationHours = Math.round((durationMinutes / 60) * 10) / 10;
+      ev.duration = `${durationHours}h`;
+
+      // Process Registrations & Automated Invoice / Payment Status
+      const regs = Array.isArray(ev.registrations) ? ev.registrations : [];
+      let paidCount = 0;
+      let partiallyPaidCount = 0;
+      let overdueCount = 0;
+      let invoicedCount = 0;
+      let pendingCount = 0;
+      let totalCollected = 0;
+      let totalOutstanding = 0;
+
+      const enrichedRegistrations = await Promise.all(
+        regs.map(async (reg) => {
+          const regObj = { ...reg };
+          const sId = reg.student?._id ? String(reg.student._id) : reg.student ? String(reg.student) : null;
+          let regInvoice = null;
+
+          if (reg.invoice) {
+            const invId = String(reg.invoice._id || reg.invoice);
+            regInvoice = invoiceById.get(invId) || (typeof reg.invoice === 'object' && reg.invoice._id ? reg.invoice : null);
+          }
+
+          if (!regInvoice && sId && invoicesByStudent.has(sId)) {
+            const candidateInvoices = invoicesByStudent.get(sId);
+            // Find exact invoice for this program or recent invoice
+            if (matchedProgram) {
+              regInvoice = candidateInvoices.find((inv) => String(inv.program) === String(matchedProgram._id));
+            }
+            if (!regInvoice && candidateInvoices.length > 0) {
+              regInvoice = candidateInvoices[0];
+            }
+          }
+
+          // Auto-generate missing program invoice for enrolled student on a priced program
+          if (!regInvoice && reg.kind === 'enrolled' && sId && matchedProgram && Number(matchedProgram.price) > 0) {
+            try {
+              regInvoice = await ensureRegistrationInvoice({
+                eventId: ev,
+                registration: regObj,
+                studentId: sId,
+                program: matchedProgram,
+                branchId: ev.branch,
+                actorId: ev.createdBy,
+              });
+              if (regInvoice) {
+                invoiceById.set(String(regInvoice._id), regInvoice);
+                const sKey = String(sId);
+                if (!invoicesByStudent.has(sKey)) invoicesByStudent.set(sKey, []);
+                invoicesByStudent.get(sKey).push(regInvoice);
+
+                if (reg._id && !ev.isScheduleModel) {
+                  CalendarEvent.updateOne(
+                    { _id: ev._id, 'registrations._id': reg._id },
+                    {
+                      $set: {
+                        'registrations.$.invoice': regInvoice._id,
+                        'registrations.$.paymentStatus': regInvoice.status === 'Paid' ? 'Paid' : 'Invoiced',
+                      },
+                    }
+                  ).exec().catch(() => {});
+                }
+              }
+            } catch (e) {
+              console.error('[enrichEventsWithFinancials] Error creating missing invoice:', e.message);
+            }
+          }
+
+          // Automated Payment Calculation
+          let autoPaymentStatus = 'Pending';
+          const now = new Date();
+
+          if (regInvoice) {
+            regObj.invoice = {
+              _id: regInvoice._id,
+              invoiceNumber: regInvoice.invoiceNumber,
+              totalAmount: regInvoice.totalAmount,
+              amountPaid: regInvoice.amountPaid,
+              balanceDue: regInvoice.balanceDue,
+              status: regInvoice.status,
+              dueDate: regInvoice.dueDate,
+            };
+            totalCollected += regInvoice.amountPaid || 0;
+            totalOutstanding += regInvoice.balanceDue || 0;
+
+            if (regInvoice.status === 'Refunded') {
+              autoPaymentStatus = 'Refunded';
+            } else if (regInvoice.status === 'Partially Refunded') {
+              autoPaymentStatus = 'Partially Refunded';
+            } else if (regInvoice.status === 'Paid' || regInvoice.balanceDue <= 0) {
+              autoPaymentStatus = 'Paid';
+            } else if (regInvoice.status === 'Partially Paid' || (regInvoice.amountPaid > 0 && regInvoice.balanceDue > 0)) {
+              autoPaymentStatus = 'Partially Paid';
+            } else if (regInvoice.status === 'Overdue' || (regInvoice.dueDate && new Date(regInvoice.dueDate) < now && regInvoice.balanceDue > 0)) {
+              autoPaymentStatus = 'Overdue';
+            } else if (regInvoice.status === 'Cancelled') {
+              autoPaymentStatus = 'Cancelled';
+            } else {
+              autoPaymentStatus = 'Invoiced';
+            }
+          } else if (reg.paymentStatus === 'Paid') {
+            autoPaymentStatus = 'Paid';
+          } else {
+            autoPaymentStatus = 'Pending';
+          }
+
+          regObj.autoPaymentStatus = autoPaymentStatus;
+
+          if (autoPaymentStatus === 'Paid') paidCount++;
+          else if (autoPaymentStatus === 'Partially Paid') partiallyPaidCount++;
+          else if (autoPaymentStatus === 'Overdue') overdueCount++;
+          else if (autoPaymentStatus === 'Invoiced') invoicedCount++;
+          else pendingCount++;
+
+          return regObj;
+        })
+      );
+
+      ev.registrations = enrichedRegistrations;
+      const totalRegs = enrichedRegistrations.length;
+
+      // Determine overall session financial status
+      let aggregateStatus = 'PENDING';
+      let statusLabel = 'PENDING';
+
+      if (totalRegs === 0) {
+        aggregateStatus = 'SCHEDULED';
+        statusLabel = 'NO STUDENTS';
+      } else if (overdueCount > 0) {
+        aggregateStatus = 'OVERDUE';
+        statusLabel = overdueCount === totalRegs ? 'OVERDUE' : `${overdueCount}/${totalRegs} OVERDUE`;
+      } else if (paidCount === totalRegs && totalRegs > 0) {
+        aggregateStatus = 'PAID';
+        statusLabel = totalRegs > 1 ? `PAID (${totalRegs}/${totalRegs})` : 'PAID';
+      } else if (partiallyPaidCount > 0 || (paidCount > 0 && paidCount < totalRegs)) {
+        aggregateStatus = 'PARTIALLY PAID';
+        statusLabel = `${paidCount}/${totalRegs} PAID`;
+      } else if (invoicedCount > 0) {
+        aggregateStatus = 'INVOICED';
+        statusLabel = 'INVOICED';
       } else {
-        autoPaymentStatus = 'Pending';
+        aggregateStatus = 'PENDING';
+        statusLabel = 'PENDING';
       }
 
-      regObj.autoPaymentStatus = autoPaymentStatus;
+      ev.financialSummary = {
+        aggregateStatus,
+        statusLabel,
+        totalRegistrations: totalRegs,
+        paidCount,
+        partiallyPaidCount,
+        overdueCount,
+        invoicedCount,
+        pendingCount,
+        totalCollected,
+        totalOutstanding,
+      };
 
-      if (autoPaymentStatus === 'Paid') paidCount++;
-      else if (autoPaymentStatus === 'Partially Paid') partiallyPaidCount++;
-      else if (autoPaymentStatus === 'Overdue') overdueCount++;
-      else if (autoPaymentStatus === 'Invoiced') invoicedCount++;
-      else pendingCount++;
-
-      return regObj;
-    });
-
-    ev.registrations = enrichedRegistrations;
-    const totalRegs = enrichedRegistrations.length;
-
-    // Determine overall session financial status
-    let aggregateStatus = 'PENDING';
-    let statusLabel = 'PENDING';
-
-    if (totalRegs === 0) {
-      aggregateStatus = 'SCHEDULED';
-      statusLabel = 'NO STUDENTS';
-    } else if (overdueCount > 0) {
-      aggregateStatus = 'OVERDUE';
-      statusLabel = overdueCount === totalRegs ? 'OVERDUE' : `${overdueCount}/${totalRegs} OVERDUE`;
-    } else if (paidCount === totalRegs && totalRegs > 0) {
-      aggregateStatus = 'PAID';
-      statusLabel = totalRegs > 1 ? `PAID (${totalRegs}/${totalRegs})` : 'PAID';
-    } else if (partiallyPaidCount > 0 || (paidCount > 0 && paidCount < totalRegs)) {
-      aggregateStatus = 'PARTIALLY PAID';
-      statusLabel = `${paidCount}/${totalRegs} PAID`;
-    } else if (invoicedCount > 0) {
-      aggregateStatus = 'INVOICED';
-      statusLabel = 'INVOICED';
-    } else {
-      aggregateStatus = 'PENDING';
-      statusLabel = 'PENDING';
-    }
-
-    ev.financialSummary = {
-      aggregateStatus,
-      statusLabel,
-      totalRegistrations: totalRegs,
-      paidCount,
-      partiallyPaidCount,
-      overdueCount,
-      invoicedCount,
-      pendingCount,
-      totalCollected,
-      totalOutstanding,
-    };
-
-    return ev;
-  });
+      return ev;
+    })
+  );
 
   return enriched;
 };
@@ -698,6 +877,7 @@ exports.createCalendarEvent = catchAsync(async (req, res, next) => {
   }
 
   const isTrans = Boolean(transportationRequired || transportation || req.body.transportationRequired || req.body.transportation);
+  const resolvedEventColor = calendarColor || programDoc?.calendarColor || '';
 
   const event = await CalendarEvent.create({
     type,
@@ -705,7 +885,7 @@ exports.createCalendarEvent = catchAsync(async (req, res, next) => {
     durationMinutes: finalDuration,
     title: autoTitle,
     program: program || null,
-    calendarColor,
+    calendarColor: resolvedEventColor,
     branch: validatedBranchId,
     venue: normalizedVenue,
     boat: normalizedVenue === 'Boat' ? selectedBoatId : null,
@@ -876,6 +1056,9 @@ exports.updateCalendarEvent = catchAsync(async (req, res, next) => {
     if (programDoc && programDoc.status === 'inactive') {
       return next(new AppError('This program is archived and cannot be used for events.', 400));
     }
+    if (!req.body.calendarColor && programDoc?.calendarColor) {
+      req.body.calendarColor = programDoc.calendarColor;
+    }
   }
 
   if (req.body.branch !== undefined) {
@@ -1026,18 +1209,61 @@ exports.addRegistration = catchAsync(async (req, res, next) => {
   );
   if (alreadyOn) return next(new AppError('This person is already on this event.', 400));
 
-  event.registrations.push({
+  // Resolve Program for invoice generation
+  let programDoc = null;
+  if (event.program) {
+    programDoc = await Program.findById(event.program);
+  }
+  if (!programDoc && event.title) {
+    const cleanTitle = String(event.title).toLowerCase().trim();
+    const allPrograms = await Program.find().lean();
+    programDoc = allPrograms.find((p) => {
+      const pTitle = (p.title || '').toLowerCase().trim();
+      if (!pTitle) return false;
+      const pBase = pTitle.replace(/\s*program\s*/gi, '').trim();
+      const evBase = cleanTitle.replace(/\s*(day\s*\d+|session\s*\d+|\(.*\))\s*/gi, '').trim();
+      return cleanTitle.includes(pTitle) || (pBase && cleanTitle.includes(pBase)) || (evBase && pTitle.includes(evBase));
+    });
+    if (programDoc) {
+      event.program = programDoc._id;
+    }
+  }
+
+  const newReg = {
     kind,
     student: studentId || null,
     lead: leadId || null,
     attendance: 'pending',
     paymentStatus: 'No Invoice',
-  });
+    invoice: null,
+  };
+
+  if (kind === 'enrolled' && studentId && programDoc && Number(programDoc.price) > 0) {
+    try {
+      const genInvoice = await ensureRegistrationInvoice({
+        eventId: event,
+        registration: newReg,
+        studentId,
+        program: programDoc,
+        branchId: event.branch,
+        actorId: req.user?._id || req.user?.id,
+      });
+      if (genInvoice) {
+        newReg.invoice = genInvoice._id;
+        newReg.paymentStatus = genInvoice.status === 'Paid' ? 'Paid' : 'Invoiced';
+      }
+    } catch (invErr) {
+      console.error('[addRegistration] Failed to auto-generate invoice:', invErr.message);
+    }
+  }
+
+  event.registrations.push(newReg);
   await event.save();
   await event.populate(POPULATE_FIELDS);
   await syncCalendarEventToSchedule(event);
 
-  return sendResponse(res, 201, 'Added to the event.', event);
+  const [enriched] = await enrichEventsWithFinancials([event]);
+  return sendResponse(res, 201, 'Added to the event.', enriched || event);
 });
 
 /**
@@ -1146,4 +1372,60 @@ exports.quickCreateStudent = catchAsync(async (req, res, next) => {
   });
 
   return sendResponse(res, 201, 'Student created successfully.', student);
+});
+
+/**
+ * POST /api/v1/calendar/:id/registrations/:regId/invoice
+ * Manually generate or re-link program invoice for a student registration
+ */
+exports.generateRegistrationInvoice = catchAsync(async (req, res, next) => {
+  const { id, regId } = req.params;
+  const event = await CalendarEvent.findById(id).populate(POPULATE_FIELDS);
+  if (!event) return next(new AppError('Calendar event not found.', 404));
+
+  const reg = event.registrations.id(regId);
+  if (!reg) return next(new AppError('Registration not found.', 404));
+  if (!reg.student) return next(new AppError('Registration has no student associated.', 400));
+
+  let programDoc = event.program;
+  if (!programDoc && event.title) {
+    const cleanTitle = String(event.title).toLowerCase().trim();
+    const allPrograms = await Program.find().lean();
+    programDoc = allPrograms.find((p) => {
+      const pTitle = (p.title || '').toLowerCase().trim();
+      if (!pTitle) return false;
+      const pBase = pTitle.replace(/\s*program\s*/gi, '').trim();
+      const evBase = cleanTitle.replace(/\s*(day\s*\d+|session\s*\d+|\(.*\))\s*/gi, '').trim();
+      return cleanTitle.includes(pTitle) || (pBase && cleanTitle.includes(pBase)) || (evBase && pTitle.includes(evBase));
+    });
+    if (programDoc) {
+      event.program = programDoc._id;
+    }
+  }
+
+  if (!programDoc) {
+    return next(new AppError('No program is associated with this calendar event.', 400));
+  }
+
+  const invoice = await ensureRegistrationInvoice({
+    eventId: event,
+    registration: reg,
+    studentId: reg.student._id || reg.student,
+    program: programDoc,
+    branchId: event.branch,
+    actorId: req.user?._id || req.user?.id,
+  });
+
+  if (invoice) {
+    reg.invoice = invoice._id;
+    reg.paymentStatus = invoice.status === 'Paid' ? 'Paid' : 'Invoiced';
+    await event.save();
+    await event.populate(POPULATE_FIELDS);
+  }
+
+  const [enriched] = await enrichEventsWithFinancials([event]);
+  return sendResponse(res, 200, 'Invoice generated and linked successfully.', {
+    event: enriched || event,
+    invoice,
+  });
 });

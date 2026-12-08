@@ -12,10 +12,15 @@ const paymentTransactionSchema = new mongoose.Schema(
       ref: 'Invoice',
       default: null,
     },
+    paymentLink: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'PaymentLink',
+      default: null,
+    },
     customer: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
+      ref: 'Customer',
+      required: false,
     },
     amount: {
       type: Number,
@@ -24,7 +29,7 @@ const paymentTransactionSchema = new mongoose.Schema(
     },
     paymentMethod: {
       type: String,
-      enum: ['Credit Card', 'Debit Card', 'Physical Card / POS Machine', 'Cash', 'Bank Transfer', 'Online Payment', 'Stripe Gateway', 'PayPal', 'Apple Pay', 'Google Pay', 'Online Gateway', 'Tabby', 'PayTabs', 'TotalPay'],
+      enum: ['Credit Card', 'Debit Card', 'Physical Card / POS Machine', 'Cash', 'Bank Transfer', 'Online Payment', 'Stripe Gateway', 'PayPal', 'Apple Pay', 'ApplePay', 'Google Pay', 'GooglePay', 'Online Gateway', 'Tabby', 'PayTabs', 'TotalPay'],
       default: 'Credit Card',
     },
     status: {

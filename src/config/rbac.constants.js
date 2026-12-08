@@ -17,6 +17,9 @@ const MODULES = {
   COACH: 'coach',
   REPORTS: 'reports',
   INTEGRATIONS: 'integrations',
+  MEMBERSHIPS: 'memberships',
+  CREDIT_WALLETS: 'credit-wallets',
+  EXPENSES: 'expenses',
 };
 
 const ACTIONS = {
@@ -113,6 +116,26 @@ const PERMISSIONS = {
 
   // ---- Phase 9 — Reports & Analytics ----
   REPORTS_VIEW: 'core:reports:view',
+
+  // ---- Membership Management Module (Addition-Only) ----
+  MEMBERSHIPS_VIEW: 'memberships:view',
+  MEMBERSHIPS_CREATE: 'memberships:create',
+  MEMBERSHIPS_UPDATE: 'memberships:update',
+  MEMBERSHIPS_DELETE: 'memberships:delete',
+
+  // ---- Student Credit Wallet Module (Addition-Only) ----
+  CREDIT_WALLETS_VIEW: 'credit-wallets:view',
+  CREDIT_WALLETS_CREATE: 'credit-wallets:create',
+  CREDIT_WALLETS_UPDATE: 'credit-wallets:update',
+  CREDIT_WALLETS_DELETE: 'credit-wallets:delete',
+  CREDIT_WALLETS_ADD_CREDIT: 'credit-wallets:add-credit',
+  CREDIT_WALLETS_EXPORT: 'credit-wallets:export',
+
+  // ---- Dedicated Expenses Management Module (Addition-Only) ----
+  EXPENSES_VIEW: 'expenses:view',
+  EXPENSES_CREATE: 'expenses:create',
+  EXPENSES_UPDATE: 'expenses:update',
+  EXPENSES_DELETE: 'expenses:delete',
 };
 
 // Default system roles. `isSystem: true` roles cannot be deleted from
@@ -184,6 +207,20 @@ const DEFAULT_ROLES = [
       PERMISSIONS.FINANCE_REFUNDS_MANAGE,
       PERMISSIONS.FINANCE_REPORTS_VIEW,
       PERMISSIONS.FINANCE_RECEIPTS_VIEW,
+      PERMISSIONS.MEMBERSHIPS_VIEW,
+      PERMISSIONS.MEMBERSHIPS_CREATE,
+      PERMISSIONS.MEMBERSHIPS_UPDATE,
+      PERMISSIONS.MEMBERSHIPS_DELETE,
+      PERMISSIONS.CREDIT_WALLETS_VIEW,
+      PERMISSIONS.CREDIT_WALLETS_CREATE,
+      PERMISSIONS.CREDIT_WALLETS_UPDATE,
+      PERMISSIONS.CREDIT_WALLETS_DELETE,
+      PERMISSIONS.CREDIT_WALLETS_ADD_CREDIT,
+      PERMISSIONS.CREDIT_WALLETS_EXPORT,
+      PERMISSIONS.EXPENSES_VIEW,
+      PERMISSIONS.EXPENSES_CREATE,
+      PERMISSIONS.EXPENSES_UPDATE,
+      PERMISSIONS.EXPENSES_DELETE,
     ],
   },
   {
@@ -216,6 +253,7 @@ const DEFAULT_ROLES = [
       PERMISSIONS.CALENDAR_CREATE,
       PERMISSIONS.CALENDAR_UPDATE,
       PERMISSIONS.CALENDAR_DELETE,
+      PERMISSIONS.MEMBERSHIPS_VIEW,
     ],
   },
   {
@@ -271,6 +309,15 @@ const DEFAULT_ROLES = [
       PERMISSIONS.FINANCE_REPORTS_VIEW,
       PERMISSIONS.FINANCE_RECEIPTS_VIEW,
       PERMISSIONS.CUSTOMERS_VIEW,
+      PERMISSIONS.CREDIT_WALLETS_VIEW,
+      PERMISSIONS.CREDIT_WALLETS_CREATE,
+      PERMISSIONS.CREDIT_WALLETS_UPDATE,
+      PERMISSIONS.CREDIT_WALLETS_ADD_CREDIT,
+      PERMISSIONS.CREDIT_WALLETS_EXPORT,
+      PERMISSIONS.EXPENSES_VIEW,
+      PERMISSIONS.EXPENSES_CREATE,
+      PERMISSIONS.EXPENSES_UPDATE,
+      PERMISSIONS.EXPENSES_DELETE,
     ],
   },
   {
@@ -296,6 +343,8 @@ const DEFAULT_ROLES = [
       PERMISSIONS.OPERATIONS_INCIDENTS_MANAGE,
       PERMISSIONS.REPORTS_VIEW,
       PERMISSIONS.PORTAL_STUDENT_VIEW,
+      PERMISSIONS.MEMBERSHIPS_VIEW,
+      PERMISSIONS.EXPENSES_VIEW,
     ],
   },
   {

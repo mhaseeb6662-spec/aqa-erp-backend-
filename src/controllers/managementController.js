@@ -985,7 +985,7 @@ exports.getProgramAnalytics = async (req, res, next) => {
         },
       },
       { $sort: { totalRevenue: -1 } },
-    ]);
+    ]).allowDiskUse(true);
 
     const enriched = programStats.map((p) => {
       const cancellationRate = p.totalSessions > 0 ? Math.round((p.cancelledSessions / p.totalSessions) * 100) : 0;

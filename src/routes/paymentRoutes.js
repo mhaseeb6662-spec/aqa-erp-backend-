@@ -38,9 +38,9 @@ router.post('/checkout', catchAsync(async (req, res, next) => {
 }));
 
 // Webhook endpoint
-router.post('/webhook/:provider', express.raw({ type: 'application/json' }), catchAsync(async (req, res, next) => {
+router.post('/webhook/:provider', catchAsync(async (req, res, next) => {
   const providerName = req.params.provider;
-  const rawBody = req.body;
+  const rawBody = req.rawBody || req.body;
   
   // Need to map route param to provider class name
   const providerMap = {
@@ -54,7 +54,7 @@ router.post('/webhook/:provider', express.raw({ type: 'application/json' }), cat
     return res.status(400).send('Unknown provider');
   }
 
-  await PaymentGatewayService.processWebhook(actualProvider, rawBody, req.headers);
+  await PaymentGatewayService.processWebhook(actualProvider, rawBody, req.headers, req.body);
   res.status(200).send('OK');
 }));
 

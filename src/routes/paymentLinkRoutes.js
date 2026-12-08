@@ -8,6 +8,11 @@ const { PERMISSIONS } = require('../config/rbac.constants');
 
 const router = express.Router();
 
+// Public routes for payment link checkout (no auth required)
+router.get('/public/:token', paymentLinkController.getPublicPaymentLink);
+router.post('/public/:token/checkout', paymentLinkController.createPublicPaymentLinkCheckout);
+router.post('/public/:token/confirm', paymentLinkController.confirmPublicPaymentLink);
+
 router.use(protect);
 
 router.get('/', paymentLinkController.getPaymentLinks);

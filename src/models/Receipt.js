@@ -17,10 +17,15 @@ const receiptSchema = new mongoose.Schema(
       ref: 'Invoice',
       default: null,
     },
+    paymentLink: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'PaymentLink',
+      default: null,
+    },
     customer: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
+      ref: 'Customer',
+      required: false,
     },
     amountPaid: {
       type: Number,

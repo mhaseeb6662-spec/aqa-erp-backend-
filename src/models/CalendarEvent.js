@@ -43,6 +43,11 @@ const registrationSchema = new mongoose.Schema(
       enum: CALENDAR_REGISTRATION_PAYMENT_STATUSES,
       default: 'No Invoice',
     },
+    invoice: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Invoice',
+      default: null,
+    },
     addedAt: {
       type: Date,
       default: Date.now,
@@ -210,5 +215,7 @@ calendarEventSchema.index({ teacher: 1, date: 1 });
 calendarEventSchema.index({ teachers: 1, date: 1 });
 calendarEventSchema.index({ program: 1 });
 calendarEventSchema.index({ location: 1 });
+calendarEventSchema.index({ 'registrations.student': 1 });
+calendarEventSchema.index({ 'registrations.invoice': 1 });
 
 module.exports = mongoose.model('CalendarEvent', calendarEventSchema);

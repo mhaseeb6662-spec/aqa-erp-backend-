@@ -29,12 +29,25 @@ exports.getPrograms = async (req, res, next) => {
     if (branch) filter.branches = branch;
     if (activeOnly === 'true') filter.status = 'active';
 
-    const programs = await Program.find(filter).populate('branches', 'name code city').sort({ createdAt: -1 });
+    const programs = await Program.find(filter)
+      .populate('branches', 'name code city')
+      .sort({ createdAt: -1 })
+      .allowDiskUse(true);
+
+    const formatted = programs.map((p) => {
+      const obj = p.toObject();
+      if (!obj.imageUrl && obj.brochureUrl) {
+        obj.imageUrl = obj.brochureUrl;
+      } else if (!obj.brochureUrl && obj.imageUrl) {
+        obj.brochureUrl = obj.imageUrl;
+      }
+      return obj;
+    });
 
     res.status(200).json({
       success: true,
-      count: programs.length,
-      data: programs,
+      count: formatted.length,
+      data: formatted,
     });
   } catch (err) {
     next(err);
@@ -46,7 +59,10 @@ exports.getProgram = async (req, res, next) => {
   try {
     const program = await Program.findById(req.params.id).populate('branches');
     if (!program) return next(new AppError('Program not found', 404));
-    res.status(200).json({ success: true, data: program });
+    const obj = program.toObject();
+    if (!obj.imageUrl && obj.brochureUrl) obj.imageUrl = obj.brochureUrl;
+    if (!obj.brochureUrl && obj.imageUrl) obj.brochureUrl = obj.imageUrl;
+    res.status(200).json({ success: true, data: obj });
   } catch (err) {
     next(err);
   }
@@ -86,10 +102,11 @@ exports.createProgram = async (req, res, next) => {
       req.body.durationMinutes = Math.round(Number(req.body.durationHours) * 60);
     }
 
-    if (req.body.brochureUrl && !req.body.imageUrl) {
-      req.body.imageUrl = req.body.brochureUrl;
+    if (req.body.brochureUrl && req.body.imageUrl && req.body.brochureUrl === req.body.imageUrl) {
+      req.body.imageUrl = '';
     } else if (req.body.imageUrl && !req.body.brochureUrl) {
       req.body.brochureUrl = req.body.imageUrl;
+      req.body.imageUrl = '';
     }
 
     if (req.body.branches && req.body.branches.length > 0) {
@@ -139,10 +156,11 @@ exports.updateProgram = async (req, res, next) => {
       req.body.durationMinutes = Math.round(Number(req.body.durationHours) * 60);
     }
 
-    if (req.body.brochureUrl && !req.body.imageUrl) {
-      req.body.imageUrl = req.body.brochureUrl;
+    if (req.body.brochureUrl && req.body.imageUrl && req.body.brochureUrl === req.body.imageUrl) {
+      req.body.imageUrl = '';
     } else if (req.body.imageUrl && !req.body.brochureUrl) {
       req.body.brochureUrl = req.body.imageUrl;
+      req.body.imageUrl = '';
     }
 
     if (req.body.branches && req.body.branches.length > 0) {
@@ -158,7 +176,7 @@ exports.updateProgram = async (req, res, next) => {
     if (oldProgram.title !== program.title) actionName = 'PROGRAM_RENAMED';
 
     await logActivity({
-      entityType: 'customer',
+      entityType: 'customer', // Using customer temporarily if program entity type not configured
       entityId: req.user._id,
       type: 'note',
       description: `${actionName}: Program "${oldProgram.title}" updated to "${program.title}".`,
@@ -166,7 +184,11 @@ exports.updateProgram = async (req, res, next) => {
       metadata: { programId: program._id, oldValues: oldProgram.toObject(), newValues: program.toObject() }
     });
 
-    res.status(200).json({ success: true, data: program });
+    const resObj = program.toObject();
+    if (!resObj.imageUrl && resObj.brochureUrl) resObj.imageUrl = resObj.brochureUrl;
+    if (!resObj.brochureUrl && resObj.imageUrl) resObj.brochureUrl = resObj.imageUrl;
+
+    res.status(200).json({ success: true, data: resObj });
   } catch (err) {
     next(err);
   }

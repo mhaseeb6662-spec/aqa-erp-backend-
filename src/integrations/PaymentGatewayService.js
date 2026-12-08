@@ -86,16 +86,27 @@ class PaymentGatewayService {
     }
   }
 
-  async processWebhook(providerName, rawBody, headers) {
+  async processWebhook(providerName, rawBody, headers, reqBody) {
     const provider = this.getProvider(providerName);
     const correlationId = crypto.randomUUID();
 
     try {
-      if (!provider.verifyWebhookSignature(rawBody, headers)) {
+      let payload;
+      if (reqBody && typeof reqBody === 'object' && Object.keys(reqBody).length > 0) {
+        payload = reqBody;
+      } else if (typeof rawBody === 'string') {
+        payload = JSON.parse(rawBody);
+      } else if (Buffer.isBuffer(rawBody)) {
+        payload = JSON.parse(rawBody.toString('utf8'));
+      } else {
+        payload = rawBody;
+      }
+
+      const isValid = await provider.verifyWebhookSignature(rawBody, headers, payload);
+      if (!isValid) {
         throw new Error('Invalid webhook signature');
       }
 
-      const payload = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
       const normalized = provider.normalizeWebhookPayload(payload);
 
       await IntegrationLog.create({
@@ -124,7 +135,7 @@ class PaymentGatewayService {
         event: 'webhook.received',
         direction: 'INBOUND',
         status: 'ERROR',
-        requestPayload: typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody),
+        requestPayload: Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : (typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody)),
         responsePayload: { error: error.message },
       });
       throw error;
@@ -132,6 +143,9 @@ class PaymentGatewayService {
   }
 
   async handleSuccessfulPayment(normalized, providerName) {
+    const mongoose = require('mongoose');
+    const PaymentLink = require('../models/PaymentLink');
+
     // IDEMPOTENCY CHECK
     const existing = await PaymentTransaction.findOne({
       provider: providerName,
@@ -142,66 +156,158 @@ class PaymentGatewayService {
       return; // Already processed
     }
 
-    const invoice = await Invoice.findById(normalized.invoiceId).populate('customer student booking program branch');
-    if (!invoice) throw new Error('Invoice not found for webhook payment');
+    let invoice = null;
+    if (mongoose.isValidObjectId(normalized.invoiceId)) {
+      invoice = await Invoice.findById(normalized.invoiceId).populate('customer student booking program branch');
+    }
+    if (!invoice && normalized.invoiceId) {
+      invoice = await Invoice.findOne({ invoiceNumber: normalized.invoiceId }).populate('customer student booking program branch');
+    }
 
-    // Amount and currency verification
-    if (normalized.currency !== 'AED') throw new Error('Currency mismatch. Expected AED.');
+    if (invoice) {
+      // Amount and currency verification
+      if (normalized.currency && normalized.currency !== 'AED') {
+        throw new Error('Currency mismatch. Expected AED.');
+      }
 
-    const paymentAmount = normalized.amount;
+      const paymentAmount = normalized.amount;
 
-    let transaction;
-    if (existing) {
-      transaction = existing;
-      transaction.status = 'Completed';
-      transaction.amount = paymentAmount;
-      transaction.paidAt = new Date();
-      await transaction.save();
-    } else {
-      transaction = await PaymentTransaction.create({
-        transactionId: `TXN-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+      let transaction;
+      if (existing) {
+        transaction = existing;
+        transaction.status = 'Completed';
+        transaction.amount = paymentAmount;
+        transaction.paidAt = new Date();
+        await transaction.save();
+      } else {
+        transaction = await PaymentTransaction.create({
+          transactionId: `TXN-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+          invoice: invoice._id,
+          customer: invoice.customer?._id || invoice.customer,
+          amount: paymentAmount,
+          paymentMethod: normalized.paymentMethod || providerName,
+          status: 'Completed',
+          provider: providerName,
+          providerTransactionId: normalized.transactionId,
+          providerSessionId: normalized.sessionId,
+          currency: normalized.currency || 'AED',
+          gatewayReference: normalized.transactionId,
+          paidAt: new Date(),
+          notes: `Online payment via ${providerName}`,
+        });
+      }
+
+      // Update Invoice
+      invoice.amountPaid = (invoice.amountPaid || 0) + paymentAmount;
+      invoice.balanceDue = invoice.totalAmount - invoice.amountPaid;
+      if (invoice.balanceDue <= 0) {
+        invoice.status = 'Paid';
+        invoice.balanceDue = 0;
+      } else {
+        invoice.status = 'Partially Paid';
+      }
+      await invoice.save();
+
+      // Update Booking if fully paid
+      if (invoice.booking && invoice.status === 'Paid') {
+        await Booking.findByIdAndUpdate(invoice.booking, { status: 'Confirmed' });
+      }
+
+      // Generate Receipt
+      await Receipt.create({
+        receiptNumber: `RCT-${Date.now().toString().slice(-6)}`,
         invoice: invoice._id,
-        customer: invoice.customer._id,
+        payment: transaction._id,
+        customer: invoice.customer?._id || invoice.customer,
         amount: paymentAmount,
+        date: new Date(),
         paymentMethod: providerName,
-        status: 'Completed',
-        provider: providerName,
-        providerTransactionId: normalized.transactionId,
-        providerSessionId: normalized.sessionId,
-        currency: normalized.currency,
-        gatewayReference: normalized.transactionId,
-        paidAt: new Date(),
-        notes: `Online payment via ${providerName}`,
+        notes: `Receipt for online payment via ${providerName}`,
       });
+
+      return;
     }
 
-    // Update Invoice
-    invoice.amountPaid += paymentAmount;
-    invoice.balanceDue = invoice.totalAmount - invoice.amountPaid;
-    if (invoice.balanceDue <= 0) {
-      invoice.status = 'Paid';
-      invoice.balanceDue = 0;
-    } else {
-      invoice.status = 'Partially Paid';
+    // Check if identifier maps to a PaymentLink
+    const linkQuery = [];
+    if (mongoose.isValidObjectId(normalized.invoiceId)) {
+      linkQuery.push({ _id: normalized.invoiceId });
     }
-    await invoice.save();
+    linkQuery.push({ token: String(normalized.invoiceId) });
 
-    // Update Booking if fully paid
-    if (invoice.booking && invoice.status === 'Paid') {
-      await Booking.findByIdAndUpdate(invoice.booking, { status: 'Confirmed' });
+    const link = await PaymentLink.findOne({ $or: linkQuery }).populate('customerId');
+
+    if (link) {
+      const paymentAmount = normalized.amount || link.amount;
+
+      link.status = 'paid';
+      link.paidAt = new Date();
+      await link.save();
+
+      let transaction;
+      if (existing) {
+        transaction = existing;
+        transaction.status = 'Completed';
+        transaction.amount = paymentAmount;
+        transaction.paidAt = new Date();
+        await transaction.save();
+      } else {
+        transaction = await PaymentTransaction.create({
+          transactionId: `TXN-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+          paymentLink: link._id,
+          customer: link.customerId?._id || link.customerId,
+          amount: paymentAmount,
+          paymentMethod: normalized.paymentMethod || providerName,
+          status: 'Completed',
+          provider: providerName,
+          providerTransactionId: normalized.transactionId,
+          providerSessionId: normalized.sessionId,
+          currency: normalized.currency || 'AED',
+          gatewayReference: normalized.transactionId,
+          paidAt: new Date(),
+          notes: `Payment Link (${link.token}) paid via ${providerName}. Ref: ${normalized.transactionId}`,
+        });
+      }
+
+      // Generate Receipt for Payment Link
+      try {
+        const Receipt = require('../models/Receipt');
+        const existingReceipt = await Receipt.findOne({ payment: transaction._id });
+        if (!existingReceipt) {
+          await Receipt.create({
+            receiptNumber: `RCT-${Date.now().toString().slice(-6)}`,
+            payment: transaction._id,
+            paymentLink: link._id,
+            customer: link.customerId?._id || link.customerId,
+            amountPaid: paymentAmount,
+            date: new Date(),
+            paymentMethod: normalized.paymentMethod || providerName,
+            notes: `Receipt for Payment Link (${link.token}) via ${providerName}`,
+          });
+        }
+      } catch (receiptErr) {
+        console.warn('Receipt creation warning for PaymentLink:', receiptErr.message);
+      }
+
+      try {
+        const logActivity = require('../utils/logActivity');
+        if (link.customerId) {
+          await logActivity({
+            entityType: 'customer',
+            entityId: link.customerId?._id || link.customerId,
+            type: 'payment_link',
+            description: `Payment link of AED ${Number(link.amount).toLocaleString()} paid via ${providerName}. Ref: ${normalized.transactionId}`,
+            performedBy: null,
+          });
+        }
+      } catch (logErr) {
+        console.warn('Customer activity log warning:', logErr.message);
+      }
+
+      return;
     }
 
-    // Generate Receipt
-    await Receipt.create({
-      receiptNumber: `RCT-${Date.now().toString().slice(-6)}`,
-      invoice: invoice._id,
-      payment: transaction._id,
-      customer: invoice.customer._id,
-      amount: paymentAmount,
-      date: new Date(),
-      paymentMethod: providerName,
-      notes: `Receipt for online payment via ${providerName}`,
-    });
+    throw new Error(`Neither Invoice nor PaymentLink found for identifier: ${normalized.invoiceId}`);
   }
 
   async refundPayment(transactionId, amount, reason) {

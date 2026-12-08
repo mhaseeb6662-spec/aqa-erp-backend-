@@ -191,7 +191,8 @@ exports.getBookings = async (req, res, next) => {
       .populate('student', 'fullName email phone')
       .populate('program', 'title category price level code brochureUrl imageUrl')
       .populate('branch', 'name code city address')
-      .sort({ sessionDate: -1 });
+      .sort({ sessionDate: -1 })
+      .allowDiskUse(true);
 
     res.status(200).json({
       success: true,

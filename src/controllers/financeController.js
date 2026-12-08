@@ -28,13 +28,45 @@ exports.getInvoices = async (req, res, next) => {
       filter.status = req.query.status;
     }
 
-    const invoices = await Invoice.find(filter)
+    const rawInvoices = await Invoice.find(filter)
       .populate('customer', 'fullName email phone')
       .populate('student', 'fullName email phone studentCode')
       .populate('invoicedBy', 'fullName email role')
       .populate('program', 'title code price')
       .populate('branch', 'name code city')
       .sort({ createdAt: -1 });
+
+    const invoices = rawInvoices.map((inv) => (inv.toObject ? inv.toObject() : inv));
+
+    // Enrich unpopulated customer/student from Customer collection
+    const unpopulatedIds = new Set();
+    invoices.forEach((inv) => {
+      if ((!inv.customer || !inv.customer.fullName) && inv.customer) {
+        unpopulatedIds.add(String(inv.customer._id || inv.customer));
+      }
+      if ((!inv.student || !inv.student.fullName) && inv.student) {
+        unpopulatedIds.add(String(inv.student._id || inv.student));
+      }
+    });
+
+    if (unpopulatedIds.size > 0) {
+      const Customer = require('../models/Customer');
+      const customers = await Customer.find({ _id: { $in: Array.from(unpopulatedIds) } })
+        .select('fullName email phone')
+        .lean();
+      const custMap = new Map(customers.map((c) => [String(c._id), c]));
+
+      invoices.forEach((inv) => {
+        const cId = String(inv.customer?._id || inv.customer);
+        if ((!inv.customer || !inv.customer.fullName) && custMap.has(cId)) {
+          inv.customer = custMap.get(cId);
+        }
+        const sId = String(inv.student?._id || inv.student);
+        if ((!inv.student || !inv.student.fullName) && custMap.has(sId)) {
+          inv.student = custMap.get(sId);
+        }
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -299,20 +331,130 @@ exports.createInvoice = async (req, res, next) => {
 
 exports.sendInvoiceReminder = async (req, res, next) => {
   try {
-    const invoice = await Invoice.findById(req.params.id).populate('customer', 'fullName email');
+    const invoice = await Invoice.findById(req.params.id)
+      .populate('program', 'title')
+      .populate('branch', 'name');
+
     if (!invoice) return next(new AppError('Invoice not found', 404));
 
-    await Notification.create({
-      recipient: invoice.customer._id,
-      title: 'Payment Reminder',
-      message: `Reminder: Invoice ${invoice.invoiceNumber} (AED ${Number(invoice.balanceDue).toLocaleString()} due) is outstanding. Please complete payment.`,
-      type: 'booking_alert',
-      link: '/finance/invoices',
-    });
+    // Resolve Customer / Student entity (from User or Customer collection)
+    const Customer = require('../models/Customer');
+    const User = require('../models/User');
+    const Notification = require('../models/Notification');
+    const EmailService = require('../integrations/EmailService');
+    const WhatsAppService = require('../integrations/WhatsAppService');
+    const logActivity = require('../utils/logActivity');
 
-    res.status(200).json({
+    let customer = null;
+    const targetId = invoice.customer || invoice.student;
+
+    if (targetId) {
+      customer = await Customer.findById(targetId).lean();
+      if (!customer) {
+        customer = await User.findById(targetId).lean();
+      }
+    }
+
+    if (!customer && invoice.student) {
+      customer = (await Customer.findById(invoice.student).lean()) || (await User.findById(invoice.student).lean());
+    }
+
+    const customerName =
+      customer?.fullName ||
+      (customer?.firstName ? `${customer.firstName} ${customer.lastName || ''}`.trim() : 'Customer');
+    const customerEmail = customer?.email || '';
+    const customerPhone = customer?.phone || '';
+
+    const formattedAmount = Number(invoice.balanceDue || invoice.totalAmount || 0).toLocaleString();
+    const reminderTitle = `Payment Reminder — Invoice ${invoice.invoiceNumber}`;
+    const reminderMessage = `Reminder: Invoice ${invoice.invoiceNumber} (AED ${formattedAmount} due) is outstanding. Please complete payment.`;
+
+    // 1. In-App Notification (always store if we have an ID)
+    const recipientId = (customer && customer._id) ? customer._id : (req.user?._id || invoice.createdBy || invoice._id);
+    try {
+      await Notification.create({
+        recipient: recipientId,
+        sender: req.user?._id || null,
+        title: reminderTitle,
+        message: reminderMessage,
+        type: 'payment_reminder',
+        invoice: invoice._id,
+        link: `/finance/invoices?search=${invoice.invoiceNumber}`,
+        sentAt: new Date(),
+      });
+    } catch (notifErr) {
+      console.warn('[sendInvoiceReminder] In-app notification warning:', notifErr.message);
+    }
+
+    // 2. Email Notification (if customer has an email)
+    let emailSent = false;
+    if (customerEmail) {
+      try {
+        const clientUrl = process.env.CLIENT_URL || 'https://erp.aquafishingacademy.com';
+        await EmailService.sendEmail({
+          to: customerEmail,
+          subject: reminderTitle,
+          template: 'invoiceIssued',
+          data: {
+            customerName,
+            invoiceNumber: invoice.invoiceNumber,
+            totalAmount: invoice.totalAmount,
+            balanceDue: invoice.balanceDue,
+            dueDate: invoice.dueDate ? new Date(invoice.dueDate).toLocaleDateString() : 'Immediate',
+            programTitle: invoice.program?.title || 'Maritime Program Enrollment',
+            paymentUrl: `${clientUrl}/finance/invoices?search=${invoice.invoiceNumber}`,
+          },
+        });
+        emailSent = true;
+      } catch (emailErr) {
+        console.error(`[sendInvoiceReminder] Email delivery failed for ${customerEmail}:`, emailErr.message);
+      }
+    }
+
+    // 3. WhatsApp Notification (if customer has phone)
+    let waSent = false;
+    if (customerPhone) {
+      try {
+        await WhatsAppService.sendMessage({
+          to: customerPhone,
+          text: `Dear ${customerName}, this is a payment reminder from Aqua Fishing Academy for Invoice ${invoice.invoiceNumber}. Outstanding amount: AED ${formattedAmount}. Please complete your payment at your earliest convenience. Thank you!`,
+          customerId: customer?._id,
+        });
+        waSent = true;
+      } catch (waErr) {
+        console.error(`[sendInvoiceReminder] WhatsApp delivery failed for ${customerPhone}:`, waErr.message);
+      }
+    }
+
+    // 4. Activity Log on customer
+    if (customer?._id) {
+      try {
+        const channels = [];
+        if (emailSent) channels.push('Email');
+        if (waSent) channels.push('WhatsApp');
+        if (channels.length === 0) channels.push('In-App');
+
+        await logActivity({
+          entityType: 'customer',
+          entityId: customer._id,
+          type: 'payment_link',
+          description: `Payment reminder sent for Invoice #${invoice.invoiceNumber} (AED ${formattedAmount} due) via ${channels.join(' & ')}.`,
+          userId: req.user?._id || null,
+        });
+      } catch (logErr) {
+        // non-blocking
+      }
+    }
+
+    return res.status(200).json({
       success: true,
-      message: `Payment reminder sent to ${invoice.customer.fullName}.`,
+      message: `Payment reminder sent successfully to ${customerName}.`,
+      data: {
+        invoiceNumber: invoice.invoiceNumber,
+        recipient: customerName,
+        email: customerEmail || null,
+        phone: customerPhone || null,
+      },
     });
   } catch (err) {
     next(err);
@@ -1315,7 +1457,8 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
     const receivables = outstandingReceivables[0]?.total || 0;
 
     const invoicesCount = await Invoice.countDocuments();
-    const paymentsCount = await PaymentTransaction.countDocuments();
+    const paymentsCount = await PaymentTransaction.countDocuments({ status: 'Completed' });
+    const receiptsCount = await Receipt.countDocuments();
     const overdueCount = await Invoice.countDocuments({ status: 'Overdue' });
 
     // --- Graph Data Calculation ---
@@ -1325,17 +1468,17 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
 
     switch (period) {
       case 'daily':
-        dateGroupId = { $dateToString: { format: '%Y-%m-%d', date: '$paidAt', timezone } };
+        dateGroupId = { $dateToString: { format: '%Y-%m-%d', date: { $ifNull: ['$paidAt', '$createdAt'] }, timezone } };
         break;
       case 'weekly':
-        dateGroupId = { $dateToString: { format: '%G-W%V', date: '$paidAt', timezone } };
+        dateGroupId = { $dateToString: { format: '%G-W%V', date: { $ifNull: ['$paidAt', '$createdAt'] }, timezone } };
         break;
       case 'yearly':
-        dateGroupId = { $dateToString: { format: '%Y', date: '$paidAt', timezone } };
+        dateGroupId = { $dateToString: { format: '%Y', date: { $ifNull: ['$paidAt', '$createdAt'] }, timezone } };
         break;
       case 'monthly':
       default:
-        dateGroupId = { $dateToString: { format: '%Y-%m', date: '$paidAt', timezone } };
+        dateGroupId = { $dateToString: { format: '%Y-%m', date: { $ifNull: ['$paidAt', '$createdAt'] }, timezone } };
         break;
     }
 
@@ -1352,17 +1495,17 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
     let refundDateGroupId;
     switch (period) {
       case 'daily':
-        refundDateGroupId = { $dateToString: { format: '%Y-%m-%d', date: '$processedAt', timezone } };
+        refundDateGroupId = { $dateToString: { format: '%Y-%m-%d', date: { $ifNull: ['$processedAt', '$createdAt'] }, timezone } };
         break;
       case 'weekly':
-        refundDateGroupId = { $dateToString: { format: '%G-W%V', date: '$processedAt', timezone } };
+        refundDateGroupId = { $dateToString: { format: '%G-W%V', date: { $ifNull: ['$processedAt', '$createdAt'] }, timezone } };
         break;
       case 'yearly':
-        refundDateGroupId = { $dateToString: { format: '%Y', date: '$processedAt', timezone } };
+        refundDateGroupId = { $dateToString: { format: '%Y', date: { $ifNull: ['$processedAt', '$createdAt'] }, timezone } };
         break;
       case 'monthly':
       default:
-        refundDateGroupId = { $dateToString: { format: '%Y-%m', date: '$processedAt', timezone } };
+        refundDateGroupId = { $dateToString: { format: '%Y-%m', date: { $ifNull: ['$processedAt', '$createdAt'] }, timezone } };
         break;
     }
 
@@ -1377,9 +1520,42 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
     ]);
 
     const trendMap = new Map();
+
+    // Pre-populate complete timeline buckets so graph always shows a complete readable axis
+    const now = new Date();
+    if (period === 'monthly') {
+      const curYear = now.getFullYear();
+      for (let m = 1; m <= 12; m++) {
+        const k = `${curYear}-${String(m).padStart(2, '0')}`;
+        trendMap.set(k, { revenue: 0, refunds: 0, netRevenue: 0 });
+      }
+    } else if (period === 'daily') {
+      for (let d = 13; d >= 0; d--) {
+        const pastDate = new Date(Date.now() - d * 24 * 60 * 60 * 1000);
+        const k = pastDate.toISOString().slice(0, 10);
+        trendMap.set(k, { revenue: 0, refunds: 0, netRevenue: 0 });
+      }
+    } else if (period === 'weekly') {
+      for (let w = 7; w >= 0; w--) {
+        const pastDate = new Date(Date.now() - w * 7 * 24 * 60 * 60 * 1000);
+        const y = pastDate.getFullYear();
+        const firstDayOfYear = new Date(y, 0, 1);
+        const pastDaysOfYear = (pastDate - firstDayOfYear) / 86400000;
+        const weekNum = String(Math.ceil((pastDaysOfYear + firstDayOfYear.getDay() + 1) / 7)).padStart(2, '0');
+        const k = `${y}-W${weekNum}`;
+        trendMap.set(k, { revenue: 0, refunds: 0, netRevenue: 0 });
+      }
+    }
+
     paymentsData.forEach(p => {
       if (p._id) {
-        trendMap.set(p._id, { revenue: p.revenue, refunds: 0, netRevenue: p.revenue });
+        if (trendMap.has(p._id)) {
+          const existing = trendMap.get(p._id);
+          existing.revenue += p.revenue;
+          existing.netRevenue = existing.revenue - existing.refunds;
+        } else {
+          trendMap.set(p._id, { revenue: p.revenue, refunds: 0, netRevenue: p.revenue });
+        }
       }
     });
 
@@ -1404,11 +1580,11 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         }
         if (granularity === 'weekly') {
           const [y, w] = rawDateStr.split('-W');
-          return `Week ${w}, ${y}`;
+          return `W${w}`;
         }
         if (granularity === 'monthly') {
           const [y, m] = rawDateStr.split('-');
-          return new Date(y, m - 1, 1).toLocaleDateString('en-AE', { month: 'short', year: 'numeric' });
+          return new Date(y, m - 1, 1).toLocaleDateString('en-AE', { month: 'short' });
         }
         return rawDateStr; // yearly
       } catch (e) {
@@ -1692,6 +1868,7 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         totalRefunds: totalRefunds[0]?.total || 0,
         invoicesCount,
         paymentsCount,
+        receiptsCount,
         overdueCount,
         trendData,
         monthlyTrend,
@@ -1717,11 +1894,55 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         vatSummary,
         costBreakdown,
         graphPeriod: period,
-        categoryBreakdown: programRevenueBreakdown.map((p) => ({
-          name: p.name,
-          percentage: p.percentage,
-          amount: p.invoicedAmount,
-        })),
+        categoryBreakdown: await (async () => {
+          const linkTxns = await PaymentTransaction.aggregate([
+            { $match: { status: 'Completed', paymentLink: { $ne: null } } },
+            { $group: { _id: null, total: { $sum: '$amount' } } },
+          ]);
+          const linkTotal = linkTxns[0]?.total || 0;
+
+          const cats = [];
+          programRevenueBreakdown
+            .filter((p) => p.invoicedAmount > 0)
+            .forEach((p) => {
+              cats.push({
+                name: p.name,
+                percentage: p.percentage,
+                amount: p.invoicedAmount,
+              });
+            });
+
+          if (linkTotal > 0) {
+            cats.push({
+              name: 'Online Payment Links',
+              percentage: 0,
+              amount: linkTotal,
+            });
+          }
+
+          const totalCatAmount = cats.reduce((acc, c) => acc + c.amount, 0);
+          if (totalCatAmount > 0) {
+            cats.forEach((c) => {
+              c.percentage = Math.round((c.amount / totalCatAmount) * 100);
+            });
+          }
+
+          cats.sort((a, b) => b.amount - a.amount);
+
+          // Pad up to top 6 programs if list has few items
+          for (const prog of allPrograms) {
+            if (cats.length >= 6) break;
+            if (!cats.some((c) => c.name === prog.title)) {
+              cats.push({
+                name: prog.title,
+                percentage: 0,
+                amount: 0,
+              });
+            }
+          }
+
+          return cats;
+        })(),
       },
     });
   } catch (err) {

@@ -81,8 +81,17 @@ class TabbyPaymentProvider {
     const signature = headers['x-tabby-signature'];
     if (!signature) return false;
     const crypto = require('crypto');
-    const expected = crypto.createHmac('sha256', this.webhookSecret).update(rawBody).digest('hex');
-    return expected === signature;
+    let bodyBuffer;
+    if (Buffer.isBuffer(rawBody)) {
+      bodyBuffer = rawBody;
+    } else if (typeof rawBody === 'string') {
+      bodyBuffer = Buffer.from(rawBody, 'utf8');
+    } else if (rawBody && typeof rawBody === 'object') {
+      bodyBuffer = Buffer.from(JSON.stringify(rawBody), 'utf8');
+    }
+    if (!bodyBuffer) return false;
+    const expected = crypto.createHmac('sha256', this.webhookSecret).update(bodyBuffer).digest('hex');
+    return expected.toLowerCase() === String(signature).toLowerCase();
   }
 
   normalizeWebhookPayload(payload) {

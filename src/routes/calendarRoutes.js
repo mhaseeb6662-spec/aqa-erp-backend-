@@ -68,5 +68,10 @@ router.patch(
   requirePermission(PERMISSIONS.CALENDAR_UPDATE),
   calendarController.updateRegistrationPaymentStatus
 );
+router.post(
+  '/:id/registrations/:regId/invoice',
+  requirePermission(PERMISSIONS.CALENDAR_UPDATE),
+  calendarController.generateRegistrationInvoice
+);
 
 module.exports = router;

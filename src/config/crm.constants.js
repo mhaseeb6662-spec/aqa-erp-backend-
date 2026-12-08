@@ -99,7 +99,19 @@ const CALENDAR_REGISTRATION_KINDS = ['enrolled', 'trial', 'waitlist'];
 // Per-registrant attendance for the session.
 const CALENDAR_ATTENDANCE_STATUSES = ['pending', 'present', 'absent'];
 
-const CALENDAR_REGISTRATION_PAYMENT_STATUSES = ['Paid', 'Invoice Generated', 'No Invoice'];
+const CALENDAR_REGISTRATION_PAYMENT_STATUSES = [
+  'Paid',
+  'Invoiced',
+  'Invoice Generated',
+  'No Invoice',
+  'Unpaid',
+  'Partially Paid',
+  'Overdue',
+  'Cancelled',
+  'Refunded',
+  'Partially Refunded',
+  'Pending',
+];
 
 module.exports = {
   LEAD_SOURCES,

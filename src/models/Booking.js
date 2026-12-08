@@ -63,4 +63,11 @@ const bookingSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+bookingSchema.index({ sessionDate: -1 });
+bookingSchema.index({ student: 1, sessionDate: -1 });
+bookingSchema.index({ parent: 1, sessionDate: -1 });
+bookingSchema.index({ program: 1 });
+bookingSchema.index({ branch: 1 });
+
 module.exports = mongoose.model('Booking', bookingSchema);
+

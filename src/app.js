@@ -16,6 +16,16 @@ const connectDB = require('./config/db');
 
 const app = express();
 
+// Disable ETag caching on API endpoints so client always gets fresh data
+app.set('etag', false);
+
+app.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
+  next();
+});
+
 // Ensure MongoDB connection is active before processing any API route (crucial for Vercel/Render serverless deployment)
 app.use(async (req, res, next) => {
   if (req.path.startsWith('/api') || req.path === '/') {
@@ -92,7 +102,7 @@ app.use(cookieParser());
 // safe — the webhook payloads are already authenticated separately via
 // HMAC signature / shared secret key.
 const skipForWebhooks = (middleware) => (req, res, next) => {
-  if (req.path.startsWith('/api/v1/webhooks/leads')) return next();
+  if (req.path.startsWith('/api/v1/webhooks/leads') || req.path.startsWith('/api/v1/payments/webhook')) return next();
   return middleware(req, res, next);
 };
 app.use(skipForWebhooks(mongoSanitize()));

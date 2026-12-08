@@ -95,4 +95,58 @@ router.use('/reports', reportRoutes);
 const paymentRoutes = require('./paymentRoutes');
 router.use('/payments', paymentRoutes);
 
+// Membership Management Module (Addition-Only)
+const membershipRoutes = require('./membershipRoutes');
+router.use('/memberships', membershipRoutes);
+const membershipPackageRoutes = require('./membershipPackageRoutes');
+router.use('/membership-packages', membershipPackageRoutes);
+
+// Student Credit Wallet Module (Addition-Only)
+const creditWalletRoutes = require('./creditWalletRoutes');
+router.use('/credit-wallets', creditWalletRoutes);
+
+// Clickable Transaction Reference Lookup (Addition-Only, Read-Only)
+const transactionReferenceRoutes = require('./transactionReferenceRoutes');
+router.use('/transaction-references', transactionReferenceRoutes);
+
+// Invoice -> Payment -> Refund Transaction Traceability (Addition-Only, Read-Only)
+const transactionTraceabilityRoutes = require('./transactionTraceabilityRoutes');
+router.use('/transaction-traceability', transactionTraceabilityRoutes);
+
+// Dedicated Expenses Management Module (Addition-Only)
+const expenseRoutes = require('./expenseRoutes');
+router.use('/expenses', expenseRoutes);
+
+// Manual Invoice Creation Module (Addition-Only)
+const manualInvoiceRoutes = require('./manualInvoiceRoutes');
+router.use('/manual-invoices', manualInvoiceRoutes);
+
+// Invoice Editing Module (Addition-Only)
+const invoiceEditRoutes = require('./invoiceEditRoutes');
+router.use('/invoice-editing', invoiceEditRoutes);
+
+// Advanced Tax Management Module (Addition-Only)
+const taxManagementRoutes = require('./taxManagementRoutes');
+router.use('/tax-management', taxManagementRoutes);
+
+// Payment Method Selection Module (Addition-Only)
+const paymentMethodRoutes = require('./paymentMethodRoutes');
+router.use('/payment-methods', paymentMethodRoutes);
+
+// Email & WhatsApp Payment Link Sharing (Addition-Only)
+const paymentLinkShareRoutes = require('./paymentLinkShareRoutes');
+router.use('/payment-link-sharing', paymentLinkShareRoutes);
+
+// Automatic Lead Status Updates After Confirmed Payments (Addition-Only)
+const leadPaymentAutomationRoutes = require('./leadPaymentAutomationRoutes');
+router.use('/lead-payment-automation', leadPaymentAutomationRoutes);
+
+// Multiple Program & Calendar Date Filtering for Financial Reports (Addition-Only)
+const financialReportFilterRoutes = require('./financialReportFilterRoutes');
+router.use('/financial-report-filters', financialReportFilterRoutes);
+
+// Individual Refund PDF Generation & Download (Addition-Only)
+const refundPdfRoutes = require('./refundPdfRoutes');
+router.use('/refund-documents', refundPdfRoutes);
+
 module.exports = router;
