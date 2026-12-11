@@ -30,5 +30,10 @@ jobs:
             cp -r /var/www/aqua-erp/backend-repo/* /var/www/aqua-erp/backend/
             cd /var/www/aqua-erp/backend
             npm install --production --no-audit
-            pm2 restart aqua-erp-backend
+            node src/migrations/20261211_boss_requirements_seed.js
+            pm2 restart aqua-erp-backend --update-env
+            sleep 3
+            pm2 status
+            curl -fsS http://127.0.0.1:5000/api/v1/health || true
+            ls -la /var/www/aqua-erp/frontend/dist/assets | tail -n 10
             echo "Backend Deployment Complete!"
