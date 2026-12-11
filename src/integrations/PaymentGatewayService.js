@@ -225,6 +225,17 @@ class PaymentGatewayService {
         notes: `Receipt for online payment via ${providerName}`,
       });
 
+      try {
+        const erpWorkflowService = require('../services/erpWorkflowService');
+        await erpWorkflowService.triggerConfirmedPaymentAutomation({
+          invoice,
+          paymentTransaction: transaction,
+          customerId: invoice.customer?._id || invoice.customer,
+        });
+      } catch (autoErr) {
+        console.warn('[PaymentGatewayService] Invoice automation warning:', autoErr.message);
+      }
+
       return;
     }
 
@@ -302,6 +313,16 @@ class PaymentGatewayService {
         }
       } catch (logErr) {
         console.warn('Customer activity log warning:', logErr.message);
+      }
+
+      try {
+        const erpWorkflowService = require('../services/erpWorkflowService');
+        await erpWorkflowService.syncPaidPaymentLinkWorkflow({
+          paymentLink: link,
+          paymentTransaction: transaction,
+        });
+      } catch (syncErr) {
+        console.warn('[PaymentGatewayService] PaymentLink workflow sync warning:', syncErr.message);
       }
 
       return;

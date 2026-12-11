@@ -271,13 +271,18 @@ exports.createInvoice = async (req, res, next) => {
     const finalIssueDate = issuedDate ? new Date(issuedDate) : new Date();
     const finalDueDate = dueDate ? new Date(dueDate) : new Date(finalIssueDate.getTime() + 15 * 86400000);
 
+    const resolvedProgramId =
+      programId || computedItems.find((i) => i.program)?.program || null;
+
     const invoice = await Invoice.create({
       invoiceNumber: finalInvoiceNumber,
       customer: targetCustomerId,
       student: targetStudentId,
       invoicedBy: invoicedByStaff,
-      program: programId || null,
+      program: resolvedProgramId,
       branch: branchId || req.user.branch || null,
+      taxConfig: req.body?.taxConfigId || null,
+      selectedPaymentMethod: String(req.body?.selectedPaymentMethod || '').trim(),
       lineItems: computedItems,
       subtotal,
       totalExcludingTax,
@@ -299,6 +304,58 @@ exports.createInvoice = async (req, res, next) => {
       createdBy: req.user.id,
     });
 
+    const erpWorkflowService = require('../services/erpWorkflowService');
+    const [creditOutcome] = await Promise.all([
+      Number(req.body?.applyCreditAmount) > 0
+        ? erpWorkflowService.applyWalletCreditToInvoice({
+            studentOrCustomerId: targetStudentId || targetCustomerId,
+            invoice,
+            requestedAmount: req.body.applyCreditAmount,
+            actorId: req.user.id,
+            notes: req.body.creditNotes || 'Credit applied during invoice creation',
+          })
+        : null,
+      erpWorkflowService
+        .autoAssignMembershipFromInvoice({
+          invoice,
+          explicitMembershipPackageId: req.body?.membershipPackageId || null,
+          explicitMembershipId: req.body?.membershipId || null,
+          actorId: req.user.id,
+        })
+        .catch((err) => console.warn('[createInvoice] Membership auto-assign warning:', err.message)),
+    ]);
+
+    if (req.body?.calendarEventId) {
+      await erpWorkflowService
+        .attachInvoiceToCalendarRegistration({
+          calendarEventId: req.body.calendarEventId,
+          registrationId: req.body.registrationId,
+          invoice,
+        })
+        .catch((err) => console.warn('[createInvoice] Calendar attach warning:', err.message));
+    }
+
+    let linkOutcome = null;
+    if (
+      Number(invoice.balanceDue) > 0 &&
+      (req.body?.generatePaymentLink || req.body?.selectedPaymentMethod || req.body?.paymentMethodConfigId)
+    ) {
+      try {
+        const originUrl = req.headers?.origin || '';
+        linkOutcome = await erpWorkflowService.createInvoicePaymentMethodAndLink({
+          invoice,
+          selectedPaymentMethod: req.body?.selectedPaymentMethod || '',
+          paymentMethodConfigId: req.body?.paymentMethodConfigId || null,
+          leadId: req.body?.leadId || null,
+          actorId: req.user.id,
+          baseClientUrl: originUrl,
+          generateLink: req.body?.generatePaymentLink !== false,
+        });
+      } catch (linkErr) {
+        console.warn('[createInvoice] Payment link generation warning:', linkErr.message);
+      }
+    }
+
     const populated = await Invoice.findById(invoice._id)
       .populate('customer', 'fullName email phone studentCode')
       .populate('student', 'fullName email phone studentCode')
@@ -319,10 +376,20 @@ exports.createInvoice = async (req, res, next) => {
       console.warn('Could not create invoice notification:', notifErr.message);
     }
 
+    const responseObj = populated ? populated.toObject() : invoice.toObject();
+    if (linkOutcome?.paymentLink) {
+      responseObj.paymentLink = linkOutcome.paymentLink;
+      responseObj.paymentUrl = linkOutcome.paymentUrl;
+    }
+    if (creditOutcome) {
+      responseObj.creditApplication = creditOutcome.application;
+      responseObj.walletBalanceAfter = creditOutcome.wallet?.availableCredit;
+    }
+
     res.status(201).json({
       success: true,
       message: 'Invoice created successfully',
-      data: populated,
+      data: responseObj,
     });
   } catch (err) {
     next(err);
@@ -826,6 +893,19 @@ exports.recordPayment = async (req, res, next) => {
         balanceDue: newBalanceDue,
       },
     });
+
+    // Trigger confirmed-payment automation (Lead -> Won, Membership auto-assign, expire links)
+    try {
+      const erpWorkflowService = require('../services/erpWorkflowService');
+      await erpWorkflowService.triggerConfirmedPaymentAutomation({
+        invoice,
+        paymentTransaction: transaction,
+        customerId: invoice.customer,
+        actorId: req.user.id,
+      });
+    } catch (autoErr) {
+      console.warn('[recordPayment] Post-payment automation warning:', autoErr.message);
+    }
   } catch (err) {
     next(err);
   }
@@ -1692,22 +1772,17 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         },
       ]),
       Program.find({ status: { $ne: 'archived' } }).lean(),
-      Invoice.aggregate([
-        {
-          $match: {
-            ...branchFilter,
-            createdAt: { $gte: periodStart, $lte: periodEnd },
-          },
-        },
-        {
-          $group: {
-            _id: '$program',
-            invoicedAmount: { $sum: '$totalAmount' },
-            collectedAmount: { $sum: '$amountPaid' },
-            invoicesCount: { $sum: 1 },
-          },
-        },
-      ]),
+      Invoice.find({
+        ...branchFilter,
+        status: { $ne: 'Cancelled' },
+        $or: [
+          { issuedDate: { $gte: periodStart, $lte: periodEnd } },
+          { issuedDate: { $exists: false }, createdAt: { $gte: periodStart, $lte: periodEnd } },
+          { issuedDate: null, createdAt: { $gte: periodStart, $lte: periodEnd } },
+        ],
+      })
+        .select('program lineItems totalAmount amountPaid amountRefunded status issuedDate createdAt')
+        .lean(),
       PaymentTransaction.aggregate([
         {
           $match: {
@@ -1730,7 +1805,12 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         {
           $match: {
             ...branchFilter,
-            createdAt: { $gte: periodStart, $lte: periodEnd },
+            status: { $ne: 'Cancelled' },
+            $or: [
+              { issuedDate: { $gte: periodStart, $lte: periodEnd } },
+              { issuedDate: { $exists: false }, createdAt: { $gte: periodStart, $lte: periodEnd } },
+              { issuedDate: null, createdAt: { $gte: periodStart, $lte: periodEnd } },
+            ],
           },
         },
         {
@@ -1744,6 +1824,59 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
         },
       ]),
     ]);
+
+    const rawProgParam = req.query.programIds || req.query.programId || '';
+    const selectedProgIds = new Set(
+      (Array.isArray(rawProgParam) ? rawProgParam : String(rawProgParam).split(','))
+        .map((id) => String(id).trim())
+        .filter((id) => mongoose.isValidObjectId(id))
+    );
+
+    const invProgMap = new Map();
+    const seenInvProg = new Set();
+    const addProgMetric = (progIdStr, invIdStr, invoicedDelta, collectedDelta) => {
+      if (!progIdStr) return;
+      if (!invProgMap.has(progIdStr)) {
+        invProgMap.set(progIdStr, { invoicedAmount: 0, collectedAmount: 0, invoicesCount: 0 });
+      }
+      const bucket = invProgMap.get(progIdStr);
+      bucket.invoicedAmount += Number(invoicedDelta) || 0;
+      bucket.collectedAmount += Number(collectedDelta) || 0;
+      const pairKey = `${progIdStr}:${invIdStr}`;
+      if (!seenInvProg.has(pairKey)) {
+        seenInvProg.add(pairKey);
+        bucket.invoicesCount += 1;
+      }
+    };
+
+    for (const inv of invoiceProgramAgg) {
+      const invIdStr = String(inv._id);
+      const totalAmt = Math.max(0, Number(inv.totalAmount) || 0);
+      const netPaidAmt = Math.max(0, (Number(inv.amountPaid) || 0) - (Number(inv.amountRefunded) || 0));
+      const paidRatio = totalAmt > 0 ? Math.min(1, netPaidAmt / totalAmt) : 0;
+
+      const progItems = (inv.lineItems || []).filter((li) => li.program);
+      if (progItems.length > 0) {
+        const itemsSum = progItems.reduce(
+          (s, li) => s + (Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1)),
+          0
+        );
+        for (const li of progItems) {
+          const itemAmt = Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1);
+          const share = itemsSum > 0 ? itemAmt / itemsSum : 1 / progItems.length;
+          const attrInvoiced = Math.round(totalAmt * share * 100) / 100;
+          const attrCollected = Math.round(attrInvoiced * paidRatio * 100) / 100;
+          addProgMetric(String(li.program), invIdStr, attrInvoiced, attrCollected);
+        }
+      } else if (inv.program) {
+        addProgMetric(String(inv.program), invIdStr, totalAmt, netPaidAmt);
+      }
+    }
+
+    const filteredPrograms =
+      selectedProgIds.size > 0
+        ? allPrograms.filter((p) => selectedProgIds.has(String(p._id)))
+        : allPrograms;
 
     const yPayMap = new Map(yearlyPayments.map((p) => [p._id, p.revenue]));
     const yRefMap = new Map(yearlyRefunds.map((r) => [r._id, r.refunds]));
@@ -1812,20 +1945,27 @@ exports.getFinancialDashboardMetrics = async (req, res, next) => {
     const ytdMargin = ytdGrossRevenue > 0 ? Math.round((ytdNetIncome / ytdGrossRevenue) * 100) : 0;
     const ytdVatCollected = Math.round(monthlyTrend.reduce((acc, m) => acc + m.vatAmount, 0) * 100) / 100;
 
-    // Real Program Revenue Breakdown
-    const invProgMap = new Map(invoiceProgramAgg.map((ip) => [String(ip._id), ip]));
-    const totalProgInvoiced = invoiceProgramAgg.reduce((acc, ip) => acc + ip.invoicedAmount, 0);
+    // Real Program Revenue Breakdown (combined invoice.program + lineItems[].program, Cancelled excluded)
+    const totalProgInvoiced = Array.from(invProgMap.values()).reduce(
+      (acc, ip) => acc + ip.invoicedAmount,
+      0
+    );
 
-    const programRevenueBreakdown = allPrograms.map((prog) => {
-      const agg = invProgMap.get(String(prog._id)) || { invoicedAmount: 0, collectedAmount: 0, invoicesCount: 0 };
-      const pct = totalProgInvoiced > 0 ? Math.round((agg.invoicedAmount / totalProgInvoiced) * 100) : 0;
+    const programRevenueBreakdown = filteredPrograms.map((prog) => {
+      const agg = invProgMap.get(String(prog._id)) || {
+        invoicedAmount: 0,
+        collectedAmount: 0,
+        invoicesCount: 0,
+      };
+      const pct =
+        totalProgInvoiced > 0 ? Math.round((agg.invoicedAmount / totalProgInvoiced) * 100) : 0;
       return {
         id: prog._id,
         name: prog.title,
         code: prog.code || '',
         price: prog.price || 0,
-        invoicedAmount: agg.invoicedAmount,
-        collectedAmount: agg.collectedAmount,
+        invoicedAmount: Math.round(agg.invoicedAmount * 100) / 100,
+        collectedAmount: Math.round(agg.collectedAmount * 100) / 100,
         invoicesCount: agg.invoicesCount,
         percentage: pct,
       };

@@ -10,14 +10,30 @@ const ParentProfile = require('../models/ParentProfile');
 const Program = require('../models/Program');
 const Branch = require('../models/Branch');
 const Notification = require('../models/Notification');
+const TaxConfiguration = require('../models/TaxConfiguration');
 const { _helpers: taxHelpers } = require('./taxManagementController');
 const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
 const sendResponse = require('../utils/apiResponse');
 
-const APPROVED_TAX_RATE = 5; // Standard UAE VAT (5%) from approved Finance & Invoice settings
-const APPROVED_TAX_RATES = [0, 5];
 const PAYMENT_TERMS_OPTIONS = ['Due on Receipt', 'Net 7 Days', 'Net 15 Days', 'Net 30 Days'];
+
+async function getDynamicTaxSettings() {
+  const activeConfigs = await TaxConfiguration.find({ status: 'Active' })
+    .sort({ createdAt: -1 })
+    .lean();
+  const approvedRates = Array.from(
+    new Set([
+      0,
+      ...activeConfigs
+        .map((c) => Number(c.taxRate))
+        .filter((n) => Number.isFinite(n) && n >= 0 && n <= 100),
+    ])
+  );
+  const primaryConfig = activeConfigs[0] || null;
+  const defaultTaxRate = primaryConfig ? Number(primaryConfig.taxRate) || 0 : 0;
+  return { activeConfigs, approvedRates, primaryConfig, defaultTaxRate };
+}
 
 function toCents(val) {
   const n = Number(val);
@@ -206,6 +222,9 @@ async function validateAndComputeManualInvoice(body, userId) {
     resolvedBranch = branchExists._id;
   }
 
+  const { approvedRates: APPROVED_TAX_RATES, defaultTaxRate: APPROVED_TAX_RATE } =
+    await getDynamicTaxSettings();
+
   // Approved tax setting validation (delegates to Advanced Tax Management if taxConfigId / isTaxExempt / item.taxConfigId passed)
   const usesAdvancedTax =
     Boolean(body.taxConfigId) ||
@@ -244,7 +263,7 @@ async function validateAndComputeManualInvoice(body, userId) {
 
     if (!Number.isFinite(effectiveTaxRate) || !APPROVED_TAX_RATES.includes(effectiveTaxRate)) {
       throw new AppError(
-        `Invalid tax rate (${taxRate}%). Approved ERP tax settings allow: ${APPROVED_TAX_RATES.join('%, ')}%.`,
+        `Invalid tax rate (${taxRate}%). Permitted active ERP tax settings allow: ${APPROVED_TAX_RATES.join('%, ')}%.`,
         400
       );
     }
@@ -584,11 +603,17 @@ function buildManualInvoicePdfBuffer(invoice, studentInfo) {
  * Exposes approved tax setting, numbering convention, and suggested unique invoice number.
  */
 exports.getManualInvoiceConfig = catchAsync(async (req, res) => {
-  const suggestedInvoiceNumber = await generateUniqueManualInvoiceNumber();
+  const [suggestedInvoiceNumber, taxSettings] = await Promise.all([
+    generateUniqueManualInvoiceNumber(),
+    getDynamicTaxSettings(),
+  ]);
   sendResponse(res, 200, 'Manual invoice configuration retrieved successfully', {
-    defaultTaxRate: APPROVED_TAX_RATE,
-    approvedTaxRates: APPROVED_TAX_RATES,
-    taxLabel: `UAE VAT (${APPROVED_TAX_RATE}%)`,
+    defaultTaxRate: taxSettings.defaultTaxRate,
+    approvedTaxRates: taxSettings.approvedRates,
+    activeTaxConfigs: taxSettings.activeConfigs,
+    taxLabel: taxSettings.primaryConfig
+      ? `${taxSettings.primaryConfig.taxName} (${taxSettings.defaultTaxRate}%)`
+      : 'No Active Tax (0%)',
     currency: 'AED',
     invoicePrefix: 'AFA-',
     suggestedInvoiceNumber,
@@ -888,6 +913,60 @@ exports.createManualInvoice = catchAsync(async (req, res) => {
     }).catch(() => {});
   }
 
+  const erpWorkflowService = require('../services/erpWorkflowService');
+  const createdInvoiceDoc = await Invoice.findById(createdInvoice._id);
+
+  let creditOutcome = null;
+  if (createdInvoiceDoc && Number(req.body?.applyCreditAmount) > 0) {
+    creditOutcome = await erpWorkflowService.applyWalletCreditToInvoice({
+      studentOrCustomerId: calc.studentInfo.studentId || calc.studentInfo.customerPayerId,
+      invoice: createdInvoiceDoc,
+      requestedAmount: req.body.applyCreditAmount,
+      actorId: req.user._id,
+      notes: req.body.creditNotes || 'Credit applied during manual invoice creation',
+    });
+  }
+
+  await erpWorkflowService
+    .autoAssignMembershipFromInvoice({
+      invoice: createdInvoiceDoc || createdInvoice,
+      explicitMembershipPackageId: req.body?.membershipPackageId || null,
+      explicitMembershipId: req.body?.membershipId || null,
+      actorId: req.user._id,
+    })
+    .catch(() => {});
+
+  if (req.body?.calendarEventId) {
+    await erpWorkflowService
+      .attachInvoiceToCalendarRegistration({
+        calendarEventId: req.body.calendarEventId,
+        registrationId: req.body.registrationId,
+        invoice: createdInvoiceDoc || createdInvoice,
+      })
+      .catch(() => {});
+  }
+
+  let linkOutcome = null;
+  if (
+    createdInvoiceDoc &&
+    Number(createdInvoiceDoc.balanceDue) > 0 &&
+    (req.body?.generatePaymentLink || req.body?.selectedPaymentMethod || req.body?.paymentMethodConfigId)
+  ) {
+    try {
+      linkOutcome = await erpWorkflowService.createInvoicePaymentMethodAndLink({
+        invoice: createdInvoiceDoc,
+        selectedPaymentMethod: req.body?.selectedPaymentMethod || '',
+        paymentMethodConfigId: req.body?.paymentMethodConfigId || null,
+        leadId: req.body?.leadId || null,
+        actorId: req.user._id,
+        baseClientUrl: req.headers?.origin || '',
+        generateLink: req.body?.generatePaymentLink !== false,
+      });
+    } catch (linkErr) {
+      console.warn('[createManualInvoice] Payment link warning:', linkErr.message);
+    }
+  }
+
   const populated = await Invoice.findById(createdInvoice._id)
     .populate('customer', 'fullName email phone')
     .populate('student', 'fullName email phone studentCode')
@@ -910,9 +989,20 @@ exports.createManualInvoice = catchAsync(async (req, res) => {
     }
   }
 
+  if (linkOutcome?.paymentLink) {
+    populated.paymentLink = linkOutcome.paymentLink;
+    populated.paymentUrl = linkOutcome.paymentUrl;
+  }
+  if (creditOutcome) {
+    populated.creditApplication = creditOutcome.application;
+    populated.walletBalanceAfter = creditOutcome.wallet?.availableCredit;
+  }
+
   sendResponse(res, 201, 'Manual invoice created successfully', {
     invoice: populated,
     manualLogId: log._id,
+    paymentLink: linkOutcome?.paymentLink || null,
+    creditApplication: creditOutcome?.application || null,
   });
 });
 

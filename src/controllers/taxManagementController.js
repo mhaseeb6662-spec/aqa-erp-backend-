@@ -532,6 +532,43 @@ exports.updateTaxConfiguration = catchAsync(async (req, res) => {
 });
 
 /**
+ * DELETE /api/v1/tax-management/configs/:id
+ * Permanently removes an unwanted tax configuration while preserving immutable audit logs
+ * and historical InvoiceTaxRecord snapshots.
+ */
+exports.deleteTaxConfiguration = catchAsync(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    throw new AppError('Invalid tax configuration ID.', 400);
+  }
+
+  const cfg = await TaxConfiguration.findById(id);
+  if (!cfg) {
+    throw new AppError('Tax configuration not found.', 404);
+  }
+
+  const previousValues = buildConfigSnapshot(cfg);
+
+  await TaxConfigurationAuditLog.create({
+    taxConfiguration: cfg._id,
+    taxCode: cfg.taxCode,
+    action: 'DELETED',
+    previousValues,
+    updatedValues: { ...previousValues, deleted: true },
+    modificationReason: String(req.body?.modificationReason || 'Removed by administrator').trim(),
+    modifiedBy: req.user._id,
+    modifiedAt: new Date(),
+  });
+
+  await TaxConfiguration.deleteOne({ _id: cfg._id });
+
+  sendResponse(res, 200, 'Tax configuration removed permanently', {
+    deletedId: id,
+    taxCode: cfg.taxCode,
+  });
+});
+
+/**
  * GET /api/v1/tax-management/configs/:id/history
  * Returns immutable audit history for a specific tax configuration.
  */

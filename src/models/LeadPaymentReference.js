@@ -25,7 +25,7 @@ const leadPaymentReferenceSchema = new mongoose.Schema(
     invoice: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Invoice',
-      default: null,
+      default: undefined,
     },
     invoiceNumber: {
       type: String,

@@ -302,31 +302,57 @@ exports.generateOrRetrievePaymentLink = catchAsync(async (req, res) => {
     }
 
     const available = PaymentGatewayService.getAvailableProviders();
-    if (!available.includes(provider)) {
-      throw new AppError(
-        `Payment gateway "${provider}" is not configured with live merchant credentials.`,
-        400
-      );
+    if (available.includes(provider)) {
+      const session = await PaymentGatewayService.createCheckoutSession({
+        providerName: provider,
+        invoice,
+        amount: invoice.balanceDue,
+        currency: 'AED',
+        customer: studentContact,
+        returnUrl: `${config.clientUrl}/finance/invoices`,
+      });
+      finalUrl = session.checkoutUrl || session.redirectUrl || '';
+      sessionId = session.sessionId || '';
     }
 
-    const session = await PaymentGatewayService.createCheckoutSession({
-      providerName: provider,
-      invoice,
-      amount: invoice.balanceDue,
-      currency: 'AED',
-      customer: studentContact,
-      returnUrl: `${config.clientUrl}/finance/invoices`,
-    });
-    finalUrl = session.checkoutUrl || session.redirectUrl || '';
-    sessionId = session.sessionId || '';
     if (!finalUrl) {
-      throw new AppError(`Gateway "${provider}" did not return a checkout URL.`, 502);
+      // Fallback to hosted ERP checkout page (/pay/:token) tied to the selected payment method
+      const token = crypto.randomBytes(16).toString('hex');
+      const baseClient = (config.clientUrl || 'https://aquafishinghub.com').replace(/\/+$/, '');
+      finalUrl = `${baseClient}/pay/${token}?invoice=${invoice.invoiceNumber}`;
+      sessionId = token;
+
+      const PaymentLink = require('../models/PaymentLink');
+      await PaymentLink.create({
+        token,
+        customerId: studentContact._id,
+        invoiceId: invoice._id,
+        amount: Number(invoice.balanceDue),
+        description: `Invoice ${invoice.invoiceNumber} (${provider})`,
+        preferredGateway: provider,
+        status: 'pending',
+        expiresAt,
+        createdBy: req.user._id,
+      }).catch(() => {});
     }
   } else {
     const token = crypto.randomBytes(16).toString('hex');
-    const baseClient = (config.clientUrl || 'http://localhost:5173').replace(/\/+$/, '');
-    finalUrl = `${baseClient}/finance/invoices?invoice=${invoice.invoiceNumber}&payToken=${token}`;
+    const baseClient = (config.clientUrl || 'https://aquafishinghub.com').replace(/\/+$/, '');
+    finalUrl = `${baseClient}/pay/${token}?invoice=${invoice.invoiceNumber}`;
     sessionId = token;
+
+    const PaymentLink = require('../models/PaymentLink');
+    await PaymentLink.create({
+      token,
+      customerId: studentContact._id,
+      invoiceId: invoice._id,
+      amount: Number(invoice.balanceDue),
+      description: `Invoice ${invoice.invoiceNumber}`,
+      preferredGateway: '',
+      status: 'pending',
+      expiresAt,
+      createdBy: req.user._id,
+    }).catch(() => {});
   }
 
   const linkId = `LNK-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
@@ -347,6 +373,22 @@ exports.generateOrRetrievePaymentLink = catchAsync(async (req, res) => {
     status: 'Active',
     createdBy: req.user._id,
   });
+
+  try {
+    const erpWorkflowService = require('../services/erpWorkflowService');
+    await erpWorkflowService.markLeadProposalSentOnLink({
+      leadId: req.body.leadId || null,
+      customerId: invoice.customer || studentContact._id,
+      studentId: invoice.student || studentContact._id,
+      invoice,
+      paymentUrl: finalUrl,
+      amount: invoice.balanceDue,
+      channel: provider || 'Payment Link',
+      actorId: req.user._id,
+    });
+  } catch (leadErr) {
+    console.warn('[paymentLinkShare] Proposal stage hook warning:', leadErr.message);
+  }
 
   // Note: Invoice status stays unchanged (NEVER marked Paid upon link creation!)
   sendResponse(res, 201, 'Payment link generated successfully', {
@@ -428,6 +470,22 @@ exports.sharePaymentLinkByEmail = catchAsync(async (req, res) => {
       errorDetails: '',
       sentBy: req.user._id,
     });
+
+    try {
+      const erpWorkflowService = require('../services/erpWorkflowService');
+      await erpWorkflowService.markLeadProposalSentOnLink({
+        leadId: req.body.leadId || null,
+        customerId: invoice.customer || studentContact._id,
+        studentId: invoice.student || studentContact._id,
+        invoice,
+        paymentUrl: linkDoc.paymentUrl,
+        amount: linkDoc.amount,
+        channel: 'Email',
+        actorId: req.user._id,
+      });
+    } catch (leadErr) {
+      console.warn('[paymentLinkShare] Email proposal hook warning:', leadErr.message);
+    }
 
     return sendResponse(res, 200, `Payment link emailed to ${studentContact.email}`, {
       shareLog: log,
@@ -520,6 +578,22 @@ exports.sharePaymentLinkByWhatsApp = catchAsync(async (req, res) => {
       sentBy: req.user._id,
     });
 
+    try {
+      const erpWorkflowService = require('../services/erpWorkflowService');
+      await erpWorkflowService.markLeadProposalSentOnLink({
+        leadId: req.body.leadId || null,
+        customerId: invoice.customer || studentContact._id,
+        studentId: invoice.student || studentContact._id,
+        invoice,
+        paymentUrl: linkDoc.paymentUrl,
+        amount: linkDoc.amount,
+        channel: 'WhatsApp',
+        actorId: req.user._id,
+      });
+    } catch (leadErr) {
+      console.warn('[paymentLinkShare] WhatsApp prepare proposal hook warning:', leadErr.message);
+    }
+
     return sendResponse(res, 200, 'WhatsApp message prepared for manual sharing', {
       shareLog: log,
       deliveryStatus: 'PREPARED',
@@ -554,6 +628,22 @@ exports.sharePaymentLinkByWhatsApp = catchAsync(async (req, res) => {
       errorDetails: '',
       sentBy: req.user._id,
     });
+
+    try {
+      const erpWorkflowService = require('../services/erpWorkflowService');
+      await erpWorkflowService.markLeadProposalSentOnLink({
+        leadId: req.body.leadId || null,
+        customerId: invoice.customer || studentContact._id,
+        studentId: invoice.student || studentContact._id,
+        invoice,
+        paymentUrl: linkDoc.paymentUrl,
+        amount: linkDoc.amount,
+        channel: 'WhatsApp',
+        actorId: req.user._id,
+      });
+    } catch (leadErr) {
+      console.warn('[paymentLinkShare] WhatsApp send proposal hook warning:', leadErr.message);
+    }
 
     return sendResponse(res, 200, `Payment link sent via WhatsApp to ${studentContact.phone}`, {
       shareLog: log,

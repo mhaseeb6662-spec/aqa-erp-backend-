@@ -4,7 +4,7 @@ function blockMutation(next) {
   next(new Error('Tax configuration audit logs are immutable and cannot be modified or deleted.'));
 }
 
-const TAX_AUDIT_ACTIONS = ['CREATED', 'UPDATED', 'STATUS_CHANGED'];
+const TAX_AUDIT_ACTIONS = ['CREATED', 'UPDATED', 'STATUS_CHANGED', 'DELETED'];
 
 /**
  * TaxConfigurationAuditLog Schema (Strict Addition-Only)

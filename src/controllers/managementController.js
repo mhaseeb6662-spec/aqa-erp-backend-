@@ -138,20 +138,42 @@ const parseDateFilters = (query) => {
     prevStart.setDate(prevStart.getDate() - 30);
     prevEnd = new Date(currentStart);
     prevEnd.setMilliseconds(-1);
-  } else if (range === 'custom' && (query.startDate || query.endDate)) {
-    // UAE is UTC+4.
-    // Ensure accurate boundaries for the selected days in UAE time
-    // regardless of server local timezone.
-    if (query.startDate) {
-      const [y, m, d] = query.startDate.split('-');
-      currentStart = new Date(Date.UTC(parseInt(y), parseInt(m) - 1, parseInt(d), 0, 0, 0, 0));
-      currentStart.setUTCHours(currentStart.getUTCHours() - 4);
+  } else if (
+    (range === 'custom' || !query.range || range === 'all') &&
+    (query.startDate || query.endDate || query.specificDate || query.month || query.year)
+  ) {
+    // UAE is UTC+4. Ensure accurate boundaries for calendar dates, months, years, or custom ranges.
+    const toUaeDayStart = (dateStr) => {
+      const [y, m, d] = String(dateStr).split('-').map((n) => parseInt(n, 10));
+      const dt = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0));
+      dt.setUTCHours(dt.getUTCHours() - 4);
+      return dt;
+    };
+    const toUaeDayEnd = (dateStr) => {
+      const [y, m, d] = String(dateStr).split('-').map((n) => parseInt(n, 10));
+      const dt = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999));
+      dt.setUTCHours(dt.getUTCHours() - 4);
+      return dt;
+    };
+
+    if (query.specificDate && /^\d{4}-\d{2}-\d{2}$/.test(String(query.specificDate).trim())) {
+      const s = String(query.specificDate).trim();
+      currentStart = toUaeDayStart(s);
+      currentEnd = toUaeDayEnd(s);
+    } else if (query.month && /^\d{4}-\d{2}$/.test(String(query.month).trim())) {
+      const [y, m] = String(query.month).trim().split('-').map((n) => parseInt(n, 10));
+      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      currentStart = toUaeDayStart(`${y}-${String(m).padStart(2, '0')}-01`);
+      currentEnd = toUaeDayEnd(`${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`);
+    } else if (query.year && /^\d{4}$/.test(String(query.year).trim())) {
+      const y = String(query.year).trim();
+      currentStart = toUaeDayStart(`${y}-01-01`);
+      currentEnd = toUaeDayEnd(`${y}-12-31`);
+    } else {
+      if (query.startDate) currentStart = toUaeDayStart(query.startDate);
+      if (query.endDate) currentEnd = toUaeDayEnd(query.endDate);
     }
-    if (query.endDate) {
-      const [y, m, d] = query.endDate.split('-');
-      currentEnd = new Date(Date.UTC(parseInt(y), parseInt(m) - 1, parseInt(d), 23, 59, 59, 999));
-      currentEnd.setUTCHours(currentEnd.getUTCHours() - 4);
-    }
+
     if (currentStart && currentEnd) {
       const diffMs = currentEnd.getTime() - currentStart.getTime();
       prevEnd = new Date(currentStart.getTime() - 1);
@@ -170,6 +192,47 @@ const parseDateFilters = (query) => {
     current: { start: currentStart, end: currentEnd },
     previous: { start: prevStart, end: prevEnd },
   };
+};
+
+const toValidObjectId = (val) => {
+  if (!val) return null;
+  const s = String(val).trim();
+  return mongoose.isValidObjectId(s) ? new mongoose.Types.ObjectId(s) : null;
+};
+
+const parseProgramIdsParam = (query = {}) => {
+  const raw = query.programIds !== undefined && query.programIds !== '' ? query.programIds : query.programId;
+  if (!raw) return [];
+  const arr = Array.isArray(raw) ? raw : String(raw).split(',');
+  return Array.from(
+    new Set(arr.map((id) => String(id).trim()).filter((id) => mongoose.isValidObjectId(id)))
+  ).map((id) => new mongoose.Types.ObjectId(id));
+};
+
+const buildDateBound = (current = {}, field = 'createdAt') => {
+  if (!current?.start && !current?.end) return null;
+  const expr = {};
+  if (current.start) expr.$gte = current.start;
+  if (current.end) expr.$lte = current.end;
+  if (field === 'issuedDate') {
+    return {
+      $or: [
+        { issuedDate: expr },
+        { issuedDate: null, createdAt: expr },
+        { issuedDate: { $exists: false }, createdAt: expr },
+      ],
+    };
+  }
+  if (field === 'paidAt') {
+    return {
+      $or: [
+        { paidAt: expr },
+        { paidAt: null, createdAt: expr },
+        { paidAt: { $exists: false }, createdAt: expr },
+      ],
+    };
+  }
+  return { [field]: expr };
 };
 
 const calcPercentChange = (current, previous) => {
@@ -411,103 +474,253 @@ exports.getExecutiveOverview = async (req, res, next) => {
 exports.getRevenueAnalytics = async (req, res, next) => {
   try {
     const dates = parseDateFilters(req.query);
-    const branchFilter = req.query.branchId ? { branch: req.query.branchId } : {};
+    const branchObjId = toValidObjectId(req.query.branchId);
+    const branchFilter = branchObjId ? { branch: branchObjId } : {};
+    const selectedProgIds = parseProgramIdsParam(req.query);
+    const selectedProgSet = new Set(selectedProgIds.map(String));
 
-    const [
-      invoices,
-      payments,
-      refunds,
-      revenueByBranch,
-      revenueByProgram,
-      revenueByMethod,
-      monthlyTrend
-    ] = await Promise.all([
-      Invoice.find({ ...branchFilter, createdAt: { $gte: dates.current.start, $lte: dates.current.end } })
+    const invDateClause = buildDateBound(dates.current, 'issuedDate');
+    const payDateClause = buildDateBound(dates.current, 'paidAt');
+    const refDateClause = buildDateBound(dates.current, 'createdAt');
+
+    const baseInvMatch = {
+      status: { $ne: 'Cancelled' },
+      ...branchFilter,
+      ...(invDateClause || {}),
+      ...(selectedProgIds.length > 0
+        ? {
+            $or: [
+              { program: { $in: selectedProgIds } },
+              { 'lineItems.program': { $in: selectedProgIds } },
+            ],
+          }
+        : {}),
+    };
+
+    const invoices = await Invoice.find(baseInvMatch)
+      .populate('customer', 'fullName email')
+      .populate('student', 'fullName email studentCode')
+      .populate('program', 'title code')
+      .populate('lineItems.program', 'title code')
+      .populate('branch', 'name')
+      .sort({ issuedDate: -1, createdAt: -1 })
+      .lean();
+
+    const invoiceIds = invoices.map((inv) => inv._id);
+    const paymentMatch = {
+      ...(payDateClause || {}),
+      ...(selectedProgIds.length > 0 || branchObjId ? { invoice: { $in: invoiceIds } } : {}),
+    };
+    const refundMatch = {
+      ...(refDateClause || {}),
+      ...(selectedProgIds.length > 0 || branchObjId ? { invoice: { $in: invoiceIds } } : {}),
+    };
+
+    const [payments, refunds, allPrograms] = await Promise.all([
+      PaymentTransaction.find(paymentMatch)
         .populate('customer', 'fullName email')
-        .populate('program', 'title')
-        .populate('branch', 'name')
-        .sort({ createdAt: -1 }),
-
-      PaymentTransaction.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } })
-        .populate('customer', 'fullName email')
-        .sort({ createdAt: -1 }),
-
-      Refund.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } }),
-
-      // Aggregations
-      Invoice.aggregate([
-        { $match: { createdAt: { $gte: dates.current.start, $lte: dates.current.end } } },
-        { $group: { _id: '$branch', totalRevenue: { $sum: '$totalAmount' }, totalCollected: { $sum: '$amountPaid' }, invoiceCount: { $sum: 1 } } },
-        { $lookup: { from: 'branches', localField: '_id', foreignField: '_id', as: 'branch' } },
-        { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
-      ]),
-
-      Invoice.aggregate([
-        { $match: { ...branchFilter, createdAt: { $gte: dates.current.start, $lte: dates.current.end } } },
-        { $group: { _id: '$program', totalRevenue: { $sum: '$totalAmount' }, totalPaid: { $sum: '$amountPaid' }, bookingsCount: { $sum: 1 } } },
-        { $lookup: { from: 'programs', localField: '_id', foreignField: '_id', as: 'program' } },
-        { $unwind: { path: '$program', preserveNullAndEmptyArrays: true } },
-        { $sort: { totalRevenue: -1 } }
-      ]),
-
-      PaymentTransaction.aggregate([
-        { $match: { status: 'Completed', createdAt: { $gte: dates.current.start, $lte: dates.current.end } } },
-        { $group: { _id: '$paymentMethod', total: { $sum: '$amount' }, count: { $sum: 1 } } },
-      ]),
-
-      Invoice.aggregate([
-        { $match: { createdAt: { $gte: new Date(new Date().setMonth(new Date().getMonth() - 5)) } } },
-        {
-          $group: {
-            _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
-            revenue: { $sum: '$totalAmount' },
-            collected: { $sum: '$amountPaid' },
-            count: { $sum: 1 },
-          },
-        },
-        { $sort: { _id: 1 } },
-      ])
+        .populate('invoice', 'invoiceNumber totalAmount program branch')
+        .sort({ paidAt: -1, createdAt: -1 })
+        .lean(),
+      Refund.find(refundMatch)
+        .populate('invoice', 'invoiceNumber totalAmount program branch')
+        .sort({ processedAt: -1, createdAt: -1 })
+        .lean(),
+      Program.find({ status: { $ne: 'archived' } }).select('title code').lean(),
     ]);
 
-    const totalInvoiced = invoices.reduce((acc, inv) => acc + (inv.totalAmount || 0), 0);
-    const totalCollected = payments.filter((p) => p.status === 'Completed').reduce((acc, p) => acc + (p.amount || 0), 0);
-    const totalRefunded = refunds.filter((r) => r.status === 'Processed').reduce((acc, r) => acc + (r.amount || 0), 0);
-    const totalDiscounted = invoices.reduce((acc, inv) => acc + (inv.discount || 0), 0);
-    const outstandingDues = invoices.reduce((acc, inv) => acc + (inv.balanceDue || 0), 0);
+    // Attribute revenue by branch, program (including lineItems[].program), and monthly trend accurately
+    const branchBucketMap = new Map();
+    const progBucketMap = new Map();
+    const seenInvProg = new Set();
+    const monthlyBucketMap = new Map();
+    const progTitleMap = new Map(allPrograms.map((p) => [String(p._id), p.title]));
+
+    const addProgramAttr = (progIdStr, title, invIdStr, revDelta, paidDelta) => {
+      if (selectedProgSet.size > 0 && progIdStr && !selectedProgSet.has(progIdStr)) {
+        return;
+      }
+      const key = progIdStr || '__UNASSIGNED__';
+      if (!progBucketMap.has(key)) {
+        progBucketMap.set(key, {
+          programId: progIdStr || null,
+          programTitle: title || progTitleMap.get(progIdStr) || 'Custom / General Invoice',
+          totalRevenue: 0,
+          totalPaid: 0,
+          bookingsCount: 0,
+        });
+      }
+      const b = progBucketMap.get(key);
+      b.totalRevenue += Number(revDelta) || 0;
+      b.totalPaid += Number(paidDelta) || 0;
+      const pair = `${key}:${invIdStr}`;
+      if (!seenInvProg.has(pair)) {
+        seenInvProg.add(pair);
+        b.bookingsCount += 1;
+      }
+    };
+
+    let totalInvoiced = 0;
+    let totalDiscounted = 0;
+    let outstandingDues = 0;
+
+    for (const inv of invoices) {
+      const invIdStr = String(inv._id);
+      const grossAmt = Math.max(0, Number(inv.totalAmount) || 0);
+      const refundedAmt = Math.max(0, Number(inv.amountRefunded) || 0);
+      const netInvAmt = Math.max(0, grossAmt - refundedAmt);
+      const paidAmt = Math.max(0, Number(inv.amountPaid) || 0);
+      const discAmt = Math.max(0, Number(inv.discount) || 0);
+      const dueAmt = Math.max(0, Number(inv.balanceDue) || 0);
+
+      // Compute program breakdown fraction if multi-program invoice + program filter active
+      const progItems = (inv.lineItems || []).filter((li) => li.program);
+      let invEffectiveShare = 1;
+      if (selectedProgSet.size > 0) {
+        if (progItems.length > 0) {
+          const allItemsSum = progItems.reduce(
+            (s, li) => s + (Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1)),
+            0
+          );
+          const matchedItemsSum = progItems
+            .filter((li) => selectedProgSet.has(String(li.program?._id || li.program)))
+            .reduce(
+              (s, li) => s + (Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1)),
+              0
+            );
+          invEffectiveShare = allItemsSum > 0 ? matchedItemsSum / allItemsSum : 1;
+        } else {
+          const topProgId = inv.program?._id ? String(inv.program._id) : inv.program ? String(inv.program) : '';
+          invEffectiveShare = selectedProgSet.has(topProgId) ? 1 : 0;
+        }
+      }
+
+      const scaledInvoiced = Math.round(grossAmt * invEffectiveShare * 100) / 100;
+      const scaledPaid = Math.round(paidAmt * invEffectiveShare * 100) / 100;
+      totalInvoiced += scaledInvoiced;
+      totalDiscounted += Math.round(discAmt * invEffectiveShare * 100) / 100;
+      outstandingDues += Math.round(dueAmt * invEffectiveShare * 100) / 100;
+
+      // Branch aggregation
+      const brId = inv.branch?._id ? String(inv.branch._id) : inv.branch ? String(inv.branch) : '__UNASSIGNED__';
+      const brName = inv.branch?.name || 'Unassigned';
+      if (!branchBucketMap.has(brId)) {
+        branchBucketMap.set(brId, {
+          branchId: inv.branch?._id || null,
+          branchName: brName,
+          totalRevenue: 0,
+          totalCollected: 0,
+          invoiceCount: 0,
+        });
+      }
+      const brB = branchBucketMap.get(brId);
+      brB.totalRevenue += scaledInvoiced;
+      brB.totalCollected += scaledPaid;
+      brB.invoiceCount += 1;
+
+      // Monthly trend bucket (by issuedDate || createdAt)
+      const invDate = new Date(inv.issuedDate || inv.createdAt);
+      const monthKey = `${invDate.getUTCFullYear()}-${String(invDate.getUTCMonth() + 1).padStart(2, '0')}`;
+      if (!monthlyBucketMap.has(monthKey)) {
+        monthlyBucketMap.set(monthKey, { _id: monthKey, revenue: 0, collected: 0, count: 0 });
+      }
+      const mB = monthlyBucketMap.get(monthKey);
+      mB.revenue += scaledInvoiced;
+      mB.collected += scaledPaid;
+      mB.count += 1;
+
+      // Program attribution (prefer item-level programs, fallback to top-level invoice.program)
+      if (progItems.length > 0) {
+        const itemsSum = progItems.reduce(
+          (s, li) => s + (Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1)),
+          0
+        );
+        for (const li of progItems) {
+          const pObj = li.program;
+          const pIdStr = String(pObj?._id || pObj);
+          const pTitle = pObj?.title || progTitleMap.get(pIdStr) || 'Program';
+          const itemAmt = Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1);
+          const share = itemsSum > 0 ? itemAmt / itemsSum : 1 / progItems.length;
+          addProgramAttr(pIdStr, pTitle, invIdStr, grossAmt * share, paidAmt * share);
+        }
+      } else if (inv.program) {
+        const pIdStr = String(inv.program?._id || inv.program);
+        const pTitle = inv.program?.title || progTitleMap.get(pIdStr) || 'Program';
+        addProgramAttr(pIdStr, pTitle, invIdStr, netInvAmt, paidAmt);
+      } else {
+        addProgramAttr(null, 'Custom Booking', invIdStr, grossAmt, paidAmt);
+      }
+    }
+
+    const totalCollected = payments
+      .filter((p) => p.status === 'Completed')
+      .reduce((acc, p) => acc + (p.amount || 0), 0);
+    const totalRefunded = refunds
+      .filter((r) => r.status === 'Processed')
+      .reduce((acc, r) => acc + (r.amount || 0), 0);
+
     const netRevenue = Math.max(0, totalInvoiced - totalRefunded - totalDiscounted);
     const avgBookingValue = invoices.length > 0 ? Math.round(totalInvoiced / invoices.length) : 0;
     const collectionRate = totalInvoiced > 0 ? Math.round((totalCollected / totalInvoiced) * 100) : 0;
+
+    // Group payments by paymentMethod
+    const methodMap = new Map();
+    for (const p of payments) {
+      if (p.status !== 'Completed') continue;
+      const m = p.paymentMethod || 'Other';
+      if (!methodMap.has(m)) methodMap.set(m, { _id: m, total: 0, count: 0 });
+      const mb = methodMap.get(m);
+      mb.total += Number(p.amount) || 0;
+      mb.count += 1;
+    }
+
+    const revenueByBranch = Array.from(branchBucketMap.values()).map((b) => ({
+      branchId: b.branchId,
+      branchName: b.branchName,
+      totalRevenue: Math.round(b.totalRevenue * 100) / 100,
+      totalCollected: Math.round(b.totalCollected * 100) / 100,
+      invoiceCount: b.invoiceCount,
+    }));
+
+    const revenueByProgram = Array.from(progBucketMap.values())
+      .map((p) => ({
+        programId: p.programId,
+        programTitle: p.programTitle,
+        totalRevenue: Math.round(p.totalRevenue * 100) / 100,
+        totalPaid: Math.round(p.totalPaid * 100) / 100,
+        bookingsCount: p.bookingsCount,
+      }))
+      .sort((a, b) => b.totalRevenue - a.totalRevenue);
+
+    const monthlyTrend = Array.from(monthlyBucketMap.values())
+      .map((m) => ({
+        _id: m._id,
+        revenue: Math.round(m.revenue * 100) / 100,
+        collected: Math.round(m.collected * 100) / 100,
+        count: m.count,
+      }))
+      .sort((a, b) => a._id.localeCompare(b._id));
 
     res.status(200).json({
       success: true,
       data: {
         summary: {
-          totalInvoiced,
-          totalCollected,
-          totalRefunded,
-          totalDiscounted,
-          netRevenue,
-          outstandingDues,
+          totalInvoiced: Math.round(totalInvoiced * 100) / 100,
+          totalCollected: Math.round(totalCollected * 100) / 100,
+          totalRefunded: Math.round(totalRefunded * 100) / 100,
+          totalDiscounted: Math.round(totalDiscounted * 100) / 100,
+          netRevenue: Math.round(netRevenue * 100) / 100,
+          outstandingDues: Math.round(outstandingDues * 100) / 100,
           avgBookingValue,
           collectionRate,
         },
-        revenueByBranch: revenueByBranch.map((b) => ({
-          branchId: b._id,
-          branchName: b.branch?.name || 'Unassigned',
-          totalRevenue: b.totalRevenue,
-          totalCollected: b.totalCollected,
-          invoiceCount: b.invoiceCount,
-        })),
-        revenueByProgram: revenueByProgram.map((p) => ({
-          programId: p._id,
-          programTitle: p.program?.title || 'Custom Booking',
-          totalRevenue: p.totalRevenue,
-          totalPaid: p.totalPaid,
-          bookingsCount: p.bookingsCount,
-        })),
-        revenueByMethod,
+        revenueByBranch,
+        revenueByProgram,
+        revenueByMethod: Array.from(methodMap.values()),
         monthlyTrend,
-        recentInvoices: invoices.slice(0, 10),
+        recentInvoices: invoices.slice(0, 15),
+        recentPayments: payments.slice(0, 15),
+        recentRefunds: refunds.slice(0, 15),
       },
     });
   } catch (err) {
@@ -924,88 +1137,120 @@ exports.getBranchPerformance = async (req, res, next) => {
 exports.getProgramAnalytics = async (req, res, next) => {
   try {
     const dates = parseDateFilters(req.query);
-    const branchFilter = req.query.branchId ? { branch: req.query.branchId } : {};
+    const branchObjId = toValidObjectId(req.query.branchId);
+    const branchFilter = branchObjId ? { branch: branchObjId } : {};
+    const selectedProgIds = parseProgramIdsParam(req.query);
+    const invDateClause = buildDateBound(dates.current, 'issuedDate');
+    const bookingDateClause = buildDateBound(dates.current, 'createdAt');
 
-    const programStats = await Program.aggregate([
-      {
-        $lookup: {
-          from: 'invoices',
-          localField: '_id',
-          foreignField: 'program',
-          as: 'invoices',
-        },
-      },
-      {
-        $lookup: {
-          from: 'bookings',
-          localField: '_id',
-          foreignField: 'program',
-          as: 'bookings',
-        },
-      },
-      {
-        $lookup: {
-          from: 'schedules',
-          localField: '_id',
-          foreignField: 'program',
-          as: 'schedules',
-        },
-      },
-      {
-        $project: {
-          _id: 1,
-          title: 1,
-          category: 1,
-          level: 1,
-          price: 1,
-          capacity: 1,
-          totalRevenue: {
-            $sum: '$invoices.totalAmount',
-          },
-          totalBookings: { $size: '$bookings' },
-          totalSessions: { $size: '$schedules' },
-          completedSessions: {
-            $size: {
-              $filter: {
-                input: '$schedules',
-                as: 's',
-                cond: { $eq: ['$$s.status', 'Completed'] },
-              },
-            },
-          },
-          cancelledSessions: {
-            $size: {
-              $filter: {
-                input: '$schedules',
-                as: 's',
-                cond: { $eq: ['$$s.status', 'Cancelled'] },
-              },
-            },
-          },
-        },
-      },
-      { $sort: { totalRevenue: -1 } },
-    ]).allowDiskUse(true);
+    const progQuery = selectedProgIds.length > 0 ? { _id: { $in: selectedProgIds } } : {};
 
-    const enriched = programStats.map((p) => {
-      const cancellationRate = p.totalSessions > 0 ? Math.round((p.cancelledSessions / p.totalSessions) * 100) : 0;
-      const occupancyRate = p.capacity > 0 && p.totalSessions > 0 ? Math.min(100, Math.round((p.totalBookings / (p.capacity * p.totalSessions)) * 100)) : 80;
+    const [programs, invoices, bookings, schedules] = await Promise.all([
+      Program.find(progQuery).select('title category level price capacity').lean(),
+      Invoice.find({
+        status: { $ne: 'Cancelled' },
+        ...branchFilter,
+        ...(invDateClause || {}),
+      })
+        .select('program lineItems totalAmount amountPaid amountRefunded')
+        .lean(),
+      Booking.find({
+        ...branchFilter,
+        ...(bookingDateClause || {}),
+      })
+        .select('program')
+        .lean(),
+      Schedule.find({ ...branchFilter }).select('program status').lean(),
+    ]);
 
-      return {
-        programId: p._id,
-        title: p.title,
-        category: p.category,
-        level: p.level,
-        price: p.price,
-        capacity: p.capacity || 10,
-        totalRevenue: p.totalRevenue || 0,
-        totalBookings: p.totalBookings || 0,
-        totalSessions: p.totalSessions || 0,
-        completedSessions: p.completedSessions || 0,
-        cancellationRate,
-        occupancyRate,
+    const revByProg = new Map();
+    const collectedByProg = new Map();
+    const invCountByProg = new Map();
+    const seenInvPair = new Set();
+
+    for (const inv of invoices) {
+      const invId = String(inv._id);
+      const netAmt = Math.max(0, (Number(inv.totalAmount) || 0) - (Number(inv.amountRefunded) || 0));
+      const paidAmt = Math.max(0, (Number(inv.amountPaid) || 0) - (Number(inv.amountRefunded) || 0));
+      const progItems = (inv.lineItems || []).filter((li) => li.program);
+
+      const addProg = (pidStr, rDelta, pDelta) => {
+        revByProg.set(pidStr, (revByProg.get(pidStr) || 0) + rDelta);
+        collectedByProg.set(pidStr, (collectedByProg.get(pidStr) || 0) + pDelta);
+        const key = `${pidStr}:${invId}`;
+        if (!seenInvPair.has(key)) {
+          seenInvPair.add(key);
+          invCountByProg.set(pidStr, (invCountByProg.get(pidStr) || 0) + 1);
+        }
       };
-    });
+
+      if (progItems.length > 0) {
+        const itemsSum = progItems.reduce(
+          (s, li) => s + (Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1)),
+          0
+        );
+        for (const li of progItems) {
+          const pidStr = String(li.program?._id || li.program);
+          const itemAmt = Number(li.amount) || Number(li.unitPrice || 0) * Number(li.quantity || 1);
+          const share = itemsSum > 0 ? itemAmt / itemsSum : 1 / progItems.length;
+          addProg(pidStr, netAmt * share, paidAmt * share);
+        }
+      } else if (inv.program) {
+        addProg(String(inv.program), netAmt, paidAmt);
+      }
+    }
+
+    const bookingsByProg = new Map();
+    for (const b of bookings) {
+      if (!b.program) continue;
+      const pid = String(b.program);
+      bookingsByProg.set(pid, (bookingsByProg.get(pid) || 0) + 1);
+    }
+
+    const schedByProg = new Map();
+    for (const s of schedules) {
+      if (!s.program) continue;
+      const pid = String(s.program);
+      if (!schedByProg.has(pid)) schedByProg.set(pid, { total: 0, completed: 0, cancelled: 0 });
+      const bucket = schedByProg.get(pid);
+      bucket.total += 1;
+      if (s.status === 'Completed') bucket.completed += 1;
+      if (s.status === 'Cancelled') bucket.cancelled += 1;
+    }
+
+    const enriched = programs
+      .map((p) => {
+        const pid = String(p._id);
+        const totalRevenue = Math.round((revByProg.get(pid) || 0) * 100) / 100;
+        const collectedRevenue = Math.round((collectedByProg.get(pid) || 0) * 100) / 100;
+        const invoicesCount = invCountByProg.get(pid) || 0;
+        const totalBookings = bookingsByProg.get(pid) || 0;
+        const sb = schedByProg.get(pid) || { total: 0, completed: 0, cancelled: 0 };
+        const cancellationRate = sb.total > 0 ? Math.round((sb.cancelled / sb.total) * 100) : 0;
+        const capacity = p.capacity || 10;
+        const occupancyRate =
+          capacity > 0 && sb.total > 0
+            ? Math.min(100, Math.round((totalBookings / (capacity * sb.total)) * 100))
+            : 80;
+
+        return {
+          programId: p._id,
+          title: p.title,
+          category: p.category,
+          level: p.level,
+          price: p.price,
+          capacity,
+          totalRevenue,
+          collectedRevenue,
+          invoicesCount,
+          totalBookings,
+          totalSessions: sb.total,
+          completedSessions: sb.completed,
+          cancellationRate,
+          occupancyRate,
+        };
+      })
+      .sort((a, b) => b.totalRevenue - a.totalRevenue);
 
     res.status(200).json({
       success: true,
@@ -1270,51 +1515,84 @@ exports.getDrilldownData = async (req, res, next) => {
   try {
     const { metricType } = req.query;
     const dates = parseDateFilters(req.query);
-    const branchFilter = req.query.branchId ? { branch: req.query.branchId } : {};
+    const branchObjId = toValidObjectId(req.query.branchId);
+    const branchFilter = branchObjId ? { branch: branchObjId } : {};
+    const selectedProgIds = parseProgramIdsParam(req.query);
+    const invDateClause = buildDateBound(dates.current, 'issuedDate');
+    const createdDateClause = buildDateBound(dates.current, 'createdAt');
+    const paidDateClause = buildDateBound(dates.current, 'paidAt');
+    const progInvClause =
+      selectedProgIds.length > 0
+        ? {
+            $or: [
+              { program: { $in: selectedProgIds } },
+              { 'lineItems.program': { $in: selectedProgIds } },
+            ],
+          }
+        : {};
 
     let records = [];
 
     switch (metricType) {
       case 'revenue':
+      case 'net_revenue':
       case 'invoices':
       case 'outstanding':
         records = await Invoice.find({
+          status: { $ne: 'Cancelled' },
+          ...(metricType === 'outstanding' ? { balanceDue: { $gt: 0 } } : {}),
           ...branchFilter,
-          createdAt: { $gte: dates.current.start, $lte: dates.current.end },
+          ...progInvClause,
+          ...(invDateClause || {}),
         })
           .populate('customer', 'fullName email phone')
+          .populate('student', 'fullName email phone studentCode')
           .populate('program', 'title category price')
           .populate('branch', 'name code')
-          .sort({ createdAt: -1 })
-          .limit(100);
+          .sort({ issuedDate: -1, createdAt: -1 })
+          .limit(100)
+          .lean();
         break;
 
       case 'cash':
       case 'payments':
         records = await PaymentTransaction.find({
-          createdAt: { $gte: dates.current.start, $lte: dates.current.end },
+          ...(paidDateClause || {}),
+        })
+          .populate('customer', 'fullName email phone')
+          .populate('invoice', 'invoiceNumber totalAmount program')
+          .sort({ paidAt: -1, createdAt: -1 })
+          .limit(100)
+          .lean();
+        break;
+
+      case 'refunds':
+        records = await Refund.find({
+          ...(createdDateClause || {}),
         })
           .populate('customer', 'fullName email phone')
           .populate('invoice', 'invoiceNumber totalAmount')
-          .sort({ createdAt: -1 })
-          .limit(100);
+          .sort({ processedAt: -1, createdAt: -1 })
+          .limit(100)
+          .lean();
         break;
 
       case 'leads':
       case 'conversion':
         records = await Lead.find({
-          createdAt: { $gte: dates.current.start, $lte: dates.current.end },
+          ...(createdDateClause || {}),
         })
           .populate('assignedTo', 'fullName email')
           .populate('interestedProgram', 'title')
           .sort({ createdAt: -1 })
-          .limit(100);
+          .limit(100)
+          .lean();
         break;
 
       case 'bookings':
         records = await Booking.find({
           ...branchFilter,
-          createdAt: { $gte: dates.current.start, $lte: dates.current.end },
+          ...(createdDateClause || {}),
         })
           .populate('student', 'fullName email phone')
           .populate('program', 'title category price')

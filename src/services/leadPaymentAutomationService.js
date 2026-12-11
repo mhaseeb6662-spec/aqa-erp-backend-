@@ -81,7 +81,12 @@ function classifyPaymentEvent({ eventType, status }) {
  * Resolves the exact Lead associated with a payment / invoice / customer / paymentLink.
  * Never guesses across ambiguous leads or updates unrelated leads.
  */
-async function resolveAssociatedLead({ invoice, paymentTransaction, customerId, studentId }) {
+async function resolveAssociatedLead({ invoice, paymentTransaction, customerId, studentId, leadId }) {
+  if (leadId && mongoose.isValidObjectId(leadId)) {
+    const directLeadById = await Lead.findById(leadId);
+    if (directLeadById) return directLeadById;
+  }
+
   // 1. Explicit LeadPaymentReference by invoice or paymentTransaction
   if (invoice?._id) {
     const byInv = await LeadPaymentReference.findOne({ invoice: invoice._id }).lean();
@@ -181,6 +186,7 @@ async function processVerifiedPaymentEvent({
   invoiceReference = '',
   customerId = null,
   studentId = null,
+  leadId = null,
   signatureVerified = true,
   triggeredByUserId = null,
 }) {
@@ -259,6 +265,7 @@ async function processVerifiedPaymentEvent({
     paymentTransaction,
     customerId,
     studentId,
+    leadId,
   });
 
   if (!lead) {

@@ -8,6 +8,7 @@ const Vessel = require('../models/Vessel');
 const Schedule = require('../models/Schedule');
 const Booking = require('../models/Booking');
 const Invoice = require('../models/Invoice');
+const TaxConfiguration = require('../models/TaxConfiguration');
 const AppError = require('../utils/appError');
 const catchAsync = require('../utils/catchAsync');
 const sendResponse = require('../utils/apiResponse');
@@ -137,7 +138,10 @@ async function ensureRegistrationInvoice({ eventId, registration, studentId, pro
   }
 
   const unitPrice = Math.max(0, Number(program.price) || 0);
-  const taxRate = 5; // standard UAE VAT
+  const activeTax = await TaxConfiguration.findOne({ status: 'Active' })
+    .sort({ taxRate: -1, createdAt: -1 })
+    .lean();
+  const taxRate = activeTax ? Math.max(0, Number(activeTax.taxRate) || 0) : 0;
   const taxAmount = Math.round(((unitPrice * taxRate) / 100) * 100) / 100;
   const totalAmount = unitPrice + taxAmount;
 
@@ -362,42 +366,9 @@ const enrichEventsWithFinancials = async (events) => {
             }
           }
 
-          // Auto-generate missing program invoice for enrolled student on a priced program
-          if (!regInvoice && reg.kind === 'enrolled' && sId && matchedProgram && Number(matchedProgram.price) > 0) {
-            try {
-              regInvoice = await ensureRegistrationInvoice({
-                eventId: ev,
-                registration: regObj,
-                studentId: sId,
-                program: matchedProgram,
-                branchId: ev.branch,
-                actorId: ev.createdBy,
-              });
-              if (regInvoice) {
-                invoiceById.set(String(regInvoice._id), regInvoice);
-                const sKey = String(sId);
-                if (!invoicesByStudent.has(sKey)) invoicesByStudent.set(sKey, []);
-                invoicesByStudent.get(sKey).push(regInvoice);
-
-                if (reg._id && !ev.isScheduleModel) {
-                  CalendarEvent.updateOne(
-                    { _id: ev._id, 'registrations._id': reg._id },
-                    {
-                      $set: {
-                        'registrations.$.invoice': regInvoice._id,
-                        'registrations.$.paymentStatus': regInvoice.status === 'Paid' ? 'Paid' : 'Invoiced',
-                      },
-                    }
-                  ).exec().catch(() => {});
-                }
-              }
-            } catch (e) {
-              console.error('[enrichEventsWithFinancials] Error creating missing invoice:', e.message);
-            }
-          }
-
-          // Automated Payment Calculation
-          let autoPaymentStatus = 'Pending';
+          // Section 1.1: Automatic invoice generation during student enrollment via Calendar is disabled.
+          // Only attach existing invoices; un-invoiced registrations remain 'No Invoice' for manual creation.
+          let autoPaymentStatus = 'No Invoice';
           const now = new Date();
 
           if (regInvoice) {
@@ -431,7 +402,7 @@ const enrichEventsWithFinancials = async (events) => {
           } else if (reg.paymentStatus === 'Paid') {
             autoPaymentStatus = 'Paid';
           } else {
-            autoPaymentStatus = 'Pending';
+            autoPaymentStatus = 'No Invoice';
           }
 
           regObj.autoPaymentStatus = autoPaymentStatus;
@@ -1238,24 +1209,8 @@ exports.addRegistration = catchAsync(async (req, res, next) => {
     invoice: null,
   };
 
-  if (kind === 'enrolled' && studentId && programDoc && Number(programDoc.price) > 0) {
-    try {
-      const genInvoice = await ensureRegistrationInvoice({
-        eventId: event,
-        registration: newReg,
-        studentId,
-        program: programDoc,
-        branchId: event.branch,
-        actorId: req.user?._id || req.user?.id,
-      });
-      if (genInvoice) {
-        newReg.invoice = genInvoice._id;
-        newReg.paymentStatus = genInvoice.status === 'Paid' ? 'Paid' : 'Invoiced';
-      }
-    } catch (invErr) {
-      console.error('[addRegistration] Failed to auto-generate invoice:', invErr.message);
-    }
-  }
+  // Section 1.1: Automatic invoice generation during student enrollment via Calendar is disabled.
+  // Admin can manually create and attach an invoice later via the "Create Invoice" button.
 
   event.registrations.push(newReg);
   await event.save();

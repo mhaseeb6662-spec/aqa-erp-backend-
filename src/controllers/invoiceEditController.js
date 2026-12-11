@@ -6,14 +6,27 @@ const User = require('../models/User');
 const Customer = require('../models/Customer');
 const StudentProfile = require('../models/StudentProfile');
 const InvoiceEditAuditLog = require('../models/InvoiceEditAuditLog');
+const TaxConfiguration = require('../models/TaxConfiguration');
 const { _helpers: taxHelpers } = require('./taxManagementController');
 const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
 const sendResponse = require('../utils/apiResponse');
 
-const APPROVED_TAX_RATES = [0, 5];
 const LOCKED_STATUSES = ['Paid', 'Refunded', 'Partially Refunded', 'Cancelled'];
 const ELEVATED_ROLE_SLUGS = ['admin', 'super-admin'];
+
+async function getPermittedTaxRates(existingRate = 0) {
+  const configs = await TaxConfiguration.find({ status: 'Active' }).select('taxRate').lean();
+  const rates = new Set([0]);
+  if (Number.isFinite(Number(existingRate)) && Number(existingRate) >= 0) {
+    rates.add(Number(existingRate));
+  }
+  for (const cfg of configs) {
+    const r = Number(cfg.taxRate);
+    if (Number.isFinite(r) && r >= 0) rates.add(r);
+  }
+  return Array.from(rates);
+}
 
 function toCents(val) {
   const n = Number(val);
@@ -36,7 +49,7 @@ function buildSnapshot(inv) {
     dueDate: inv.dueDate,
     notes: inv.notes || '',
     paymentTerms: inv.paymentTerms || 'Net 15 Days',
-    taxRate: Number(inv.taxRate ?? 5),
+    taxRate: Number(inv.taxRate ?? 0),
     taxAmount: Number(inv.taxAmount || 0),
     discount: Number(inv.discount || 0),
     subtotal: Number(inv.subtotal || 0),
@@ -52,7 +65,7 @@ function buildSnapshot(inv) {
       quantity: Number(it.quantity || 1),
       unitPrice: Number(it.unitPrice || 0),
       amount: Number(it.amount || 0),
-      taxRate: Number(it.taxRate ?? inv.taxRate ?? 5),
+      taxRate: Number(it.taxRate ?? inv.taxRate ?? 0),
       taxAmount: Number(it.taxAmount || 0),
       program: it.program ? String(it.program) : null,
     })),
@@ -184,7 +197,7 @@ async function enrichInvoicesList(rawInvoices) {
 /**
  * Computes & validates updated invoice values in integer cents.
  */
-function computeUpdatedInvoiceValues(existingInvoice, body) {
+async function computeUpdatedInvoiceValues(existingInvoice, body) {
   const { issuedDate, dueDate, notes, lineItems, taxRate, discount, paymentTerms } = body;
 
   const nextIssuedDate =
@@ -205,14 +218,15 @@ function computeUpdatedInvoiceValues(existingInvoice, body) {
     throw new AppError('Due date cannot be earlier than invoice date.', 400);
   }
 
+  const permittedRates = await getPermittedTaxRates(existingInvoice.taxRate);
   const nextTaxRate =
     taxRate !== undefined && taxRate !== null && taxRate !== ''
       ? Number(taxRate)
-      : Number(existingInvoice.taxRate ?? 5);
+      : Number(existingInvoice.taxRate ?? 0);
 
-  if (!Number.isFinite(nextTaxRate) || !APPROVED_TAX_RATES.includes(nextTaxRate)) {
+  if (!Number.isFinite(nextTaxRate) || nextTaxRate < 0 || nextTaxRate > 100 || !permittedRates.includes(nextTaxRate)) {
     throw new AppError(
-      `Invalid tax rate (${taxRate}%). Approved ERP tax rates: ${APPROVED_TAX_RATES.join('%, ')}%.`,
+      `Invalid tax rate (${taxRate}%). Permitted ERP tax rates: ${permittedRates.join('%, ')}%.`,
       400
     );
   }
@@ -271,9 +285,9 @@ function computeUpdatedInvoiceValues(existingInvoice, body) {
       raw.taxRate !== '';
     const itemTaxRate = useItemSpecificRate ? Number(raw.taxRate) : nextTaxRate;
 
-    if (!Number.isFinite(itemTaxRate) || !APPROVED_TAX_RATES.includes(itemTaxRate)) {
+    if (!Number.isFinite(itemTaxRate) || itemTaxRate < 0 || itemTaxRate > 100 || !permittedRates.includes(itemTaxRate)) {
       throw new AppError(
-        `Item "${title}" tax rate must match approved tax settings (${APPROVED_TAX_RATES.join('%, ')}%).`,
+        `Item "${title}" tax rate must match permitted tax settings (${permittedRates.join('%, ')}%).`,
         400
       );
     }
@@ -492,10 +506,13 @@ async function computeUpdatedValuesWithAdvancedTax(existingInvoice, body) {
     rawItems.some((it) => Boolean(it.taxConfigId) || Boolean(it.isTaxExempt));
 
   if (!usesAdvancedTax) {
-    return { nextCalc: computeUpdatedInvoiceValues(existingInvoice, body), advancedTaxBreakdown: null };
+    return {
+      nextCalc: await computeUpdatedInvoiceValues(existingInvoice, body),
+      advancedTaxBreakdown: null,
+    };
   }
 
-  const baseCalc = computeUpdatedInvoiceValues(existingInvoice, { ...body, taxRate: 0 });
+  const baseCalc = await computeUpdatedInvoiceValues(existingInvoice, { ...body, taxRate: 0 });
   const taxCalc = await taxHelpers.calculateTaxBreakdown({
     lineItems: baseCalc.lineItems.map((it, idx) => ({
       ...it,
@@ -510,7 +527,7 @@ async function computeUpdatedValuesWithAdvancedTax(existingInvoice, body) {
     fallbackTaxRate:
       body.taxRate !== undefined && body.taxRate !== null && body.taxRate !== ''
         ? Number(body.taxRate)
-        : Number(existingInvoice.taxRate ?? 5),
+        : Number(existingInvoice.taxRate ?? 0),
   });
 
   const updatedLineItems = baseCalc.lineItems.map((it, idx) => ({

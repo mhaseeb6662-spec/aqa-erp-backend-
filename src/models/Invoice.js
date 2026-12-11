@@ -103,6 +103,21 @@ const invoiceSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    appliedCreditAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    selectedPaymentMethod: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    taxConfig: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'TaxConfiguration',
+      default: null,
+    },
     balanceDue: {
       type: Number,
       required: true,

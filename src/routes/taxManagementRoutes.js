@@ -50,7 +50,8 @@ router.post(
 router
   .route('/configs/:id')
   .put(requirePermission(PERMISSIONS.SETTINGS_MANAGE), taxManagementController.updateTaxConfiguration)
-  .patch(requirePermission(PERMISSIONS.SETTINGS_MANAGE), taxManagementController.updateTaxConfiguration);
+  .patch(requirePermission(PERMISSIONS.SETTINGS_MANAGE), taxManagementController.updateTaxConfiguration)
+  .delete(requirePermission(PERMISSIONS.SETTINGS_MANAGE), taxManagementController.deleteTaxConfiguration);
 
 router.get(
   '/configs/:id/history',
