@@ -20,7 +20,7 @@ async function validateBranches(branchIds) {
 // Get all programs with filters
 exports.getPrograms = async (req, res, next) => {
   try {
-    const { category, level, ageGroup, branch, activeOnly } = req.query;
+    const { category, level, ageGroup, branch, activeOnly, summary } = req.query;
     const filter = {};
 
     if (category) filter.category = category;
@@ -29,11 +29,16 @@ exports.getPrograms = async (req, res, next) => {
     if (branch) filter.branches = branch;
     if (activeOnly === 'true') filter.status = 'active';
 
-    const programs = await Program.find(filter)
+    let query = Program.find(filter)
       .populate('branches', 'name code city')
       .sort({ createdAt: -1 })
-      .allowDiskUse(true)
-      .lean();
+      .allowDiskUse(true);
+
+    if (summary === 'true') {
+      query = query.select('-imageUrl -brochureUrl -brochureMetadata');
+    }
+
+    const programs = await query.lean();
 
     const formatted = programs.map((obj) => {
       if (!obj.imageUrl && obj.brochureUrl) {
