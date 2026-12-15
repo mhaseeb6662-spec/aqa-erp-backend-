@@ -1,4 +1,6 @@
 const express = require('express');
+const mongoose = require('mongoose');
+const compression = require('compression');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
@@ -16,6 +18,12 @@ const connectDB = require('./config/db');
 
 const app = express();
 
+// Trust first reverse-proxy hop (Nginx on VPS) so rate-limit & req.ip work reliably
+app.set('trust proxy', 1);
+
+// Compress JSON & text API responses cleanly (major speedup for large payloads)
+app.use(compression({ threshold: 1024 }));
+
 // Disable ETag caching on API endpoints so client always gets fresh data
 app.set('etag', false);
 
@@ -26,9 +34,9 @@ app.use((req, res, next) => {
   next();
 });
 
-// Ensure MongoDB connection is active before processing any API route (crucial for Vercel/Render serverless deployment)
+// Ensure MongoDB connection is active before processing any API route (crucial for serverless deployment)
 app.use(async (req, res, next) => {
-  if (req.path.startsWith('/api') || req.path === '/') {
+  if ((req.path.startsWith('/api') || req.path === '/') && mongoose.connection.readyState !== 1) {
     try {
       await connectDB();
     } catch (err) {

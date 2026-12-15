@@ -40,7 +40,8 @@ exports.getCustomers = catchAsync(async (req, res) => {
       .populate('assignedTo', 'fullName email')
       .sort({ convertedAt: -1, createdAt: -1 })
       .skip(skip)
-      .limit(limitNum),
+      .limit(limitNum)
+      .lean(),
     Customer.countDocuments(filter),
   ]);
 

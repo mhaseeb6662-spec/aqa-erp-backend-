@@ -105,6 +105,8 @@ const leadSchema = new mongoose.Schema(
 leadSchema.index({ fullName: 'text', phone: 'text', email: 'text' });
 leadSchema.index({ assignedTo: 1 });
 leadSchema.index({ source: 1 });
+leadSchema.index({ createdAt: -1 });
+leadSchema.index({ stage: 1, createdAt: -1 });
 // DB-level backstop against duplicate webhook redelivery: unique per
 // (source, externalId) but only for docs that actually have an externalId
 // — a partialFilterExpression is used (rather than plain `sparse: true`)

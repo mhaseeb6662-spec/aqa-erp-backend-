@@ -153,7 +153,7 @@ async function computeExpenseAnalyticsAndReports(queryParams = {}) {
     if (!mongoose.isValidObjectId(branchId)) {
       throw new AppError('Invalid branch filter ID.', 400);
     }
-    baseMatch.branch = branchId;
+    baseMatch.branch = new mongoose.Types.ObjectId(branchId);
   }
 
   if (expenseReference && String(expenseReference).trim()) {

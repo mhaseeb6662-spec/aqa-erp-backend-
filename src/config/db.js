@@ -35,6 +35,10 @@ const connectDB = async () => {
   const options = {
     serverSelectionTimeoutMS: 5000,
     socketTimeoutMS: 45000,
+    maxPoolSize: 25,
+    minPoolSize: 5,
+    maxIdleTimeMS: 30000,
+    compressors: ['zlib'],
   };
 
   const targetUri = config.mongoUri || FALLBACK_DIRECT_URI;

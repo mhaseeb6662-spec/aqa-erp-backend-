@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Vessel = require('../models/Vessel');
 const Maintenance = require('../models/Maintenance');
 const Equipment = require('../models/Equipment');
@@ -11,7 +12,7 @@ const logActivity = require('../utils/logActivity');
 
 exports.getAllVessels = async (req, res, next) => {
   try {
-    const vessels = await Vessel.find().populate('branch', 'name code').sort({ createdAt: -1 });
+    const vessels = await Vessel.find().populate('branch', 'name code').sort({ createdAt: -1 }).lean();
     res.status(200).json({ success: true, count: vessels.length, data: vessels });
   } catch (err) {
     next(err);
@@ -81,7 +82,7 @@ exports.getOperationsDashboard = async (req, res, next) => {
     const [todaySessions, activeTrips, vessels, pendingIncidents, lowEquipment, totalEquipment] = await Promise.all([
       Schedule.countDocuments({ startTime: { $gte: today, $lt: tomorrow } }),
       Schedule.countDocuments({ sessionType: 'Trip', startTime: { $gte: today, $lt: tomorrow } }),
-      Vessel.find(),
+      Vessel.find().select('operationalStatus').lean(),
       Incident.countDocuments({ status: { $in: ['Open', 'Under Investigation'] } }),
       Equipment.countDocuments({ availableQuantity: { $lt: 5 }, status: 'Active' }),
       Equipment.countDocuments({ status: 'Active' }),
@@ -126,7 +127,10 @@ exports.getAllEquipment = async (req, res, next) => {
     if (req.query.category && req.query.category !== 'All') {
       filter.category = req.query.category;
     }
-    if (req.query.branch) {
+    if (req.query.branch && req.query.branch !== 'all') {
+      if (!mongoose.isValidObjectId(req.query.branch)) {
+        return res.status(200).json({ success: true, count: 0, data: [] });
+      }
       filter.branch = req.query.branch;
     }
     if (req.query.status && req.query.status !== 'All') {
@@ -142,7 +146,8 @@ exports.getAllEquipment = async (req, res, next) => {
 
     const equipment = await Equipment.find(filter)
       .populate('branch', 'name code city')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     res.status(200).json({ success: true, count: equipment.length, data: equipment });
   } catch (err) {
@@ -152,7 +157,7 @@ exports.getAllEquipment = async (req, res, next) => {
 
 exports.getInventoryMetrics = async (req, res, next) => {
   try {
-    const allItems = await Equipment.find();
+    const allItems = await Equipment.find().lean();
 
     const academyItems = allItems.filter((i) => (i.inventoryType || 'ACADEMY_USE') === 'ACADEMY_USE');
     const merchandiseItems = allItems.filter((i) => i.inventoryType === 'MERCHANDISE_FOR_SALE');

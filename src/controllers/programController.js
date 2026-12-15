@@ -32,10 +32,10 @@ exports.getPrograms = async (req, res, next) => {
     const programs = await Program.find(filter)
       .populate('branches', 'name code city')
       .sort({ createdAt: -1 })
-      .allowDiskUse(true);
+      .allowDiskUse(true)
+      .lean();
 
-    const formatted = programs.map((p) => {
-      const obj = p.toObject();
+    const formatted = programs.map((obj) => {
       if (!obj.imageUrl && obj.brochureUrl) {
         obj.imageUrl = obj.brochureUrl;
       } else if (!obj.brochureUrl && obj.imageUrl) {

@@ -28,15 +28,14 @@ exports.getInvoices = async (req, res, next) => {
       filter.status = req.query.status;
     }
 
-    const rawInvoices = await Invoice.find(filter)
+    const invoices = await Invoice.find(filter)
       .populate('customer', 'fullName email phone')
       .populate('student', 'fullName email phone studentCode')
       .populate('invoicedBy', 'fullName email role')
       .populate('program', 'title code price')
       .populate('branch', 'name code city')
-      .sort({ createdAt: -1 });
-
-    const invoices = rawInvoices.map((inv) => (inv.toObject ? inv.toObject() : inv));
+      .sort({ createdAt: -1 })
+      .lean();
 
     // Enrich unpopulated customer/student from Customer collection
     const unpopulatedIds = new Set();
@@ -1023,7 +1022,8 @@ exports.getPayments = async (req, res, next) => {
       .populate('customer', 'fullName email')
       .populate('recordedBy', 'fullName email')
       .populate('invoice', 'invoiceNumber totalAmount status')
-      .sort({ paidAt: -1 });
+      .sort({ paidAt: -1 })
+      .lean();
 
     res.status(200).json({ success: true, count: payments.length, data: payments });
   } catch (err) {
@@ -1039,26 +1039,40 @@ exports.getEligibleRefundTransactions = async (req, res, next) => {
     const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
     const cleanSearch = (search || '').trim();
 
-    // 1. Backfill any historical 'Paid' / 'Partially Paid' invoices that lack a PaymentTransaction
+    // 1. Backfill any historical 'Paid' / 'Partially Paid' invoices that lack a PaymentTransaction (bulk single-pass)
     const paidInvoicesWithoutTxn = await Invoice.find({
       status: { $in: ['Paid', 'Partially Paid'] },
       amountPaid: { $gt: 0 },
-    }).lean();
+    })
+      .select('_id customer amountPaid totalAmount invoiceNumber updatedAt createdAt')
+      .lean();
 
-    for (const inv of paidInvoicesWithoutTxn) {
-      const exists = await PaymentTransaction.findOne({ invoice: inv._id });
-      if (!exists) {
-        await PaymentTransaction.create({
-          transactionId: 'TXN-REC-' + Math.floor(100000 + Math.random() * 900000),
-          invoice: inv._id,
-          customer: inv.customer,
-          amount: inv.amountPaid || inv.totalAmount,
-          paymentMethod: 'Bank Transfer',
-          status: 'Completed',
-          approvalCode: 'AUTO_RECONCILED',
-          notes: `Reconciled transaction for paid invoice ${inv.invoiceNumber}`,
-          paidAt: inv.updatedAt || inv.createdAt || new Date(),
-        });
+    if (paidInvoicesWithoutTxn.length > 0) {
+      const paidInvIds = paidInvoicesWithoutTxn.map((inv) => inv._id);
+      const existingTxnInvoiceIds = await PaymentTransaction.distinct('invoice', {
+        invoice: { $in: paidInvIds },
+      });
+      const existingSet = new Set(existingTxnInvoiceIds.map((id) => String(id)));
+      const missingDocs = [];
+
+      for (const inv of paidInvoicesWithoutTxn) {
+        if (!existingSet.has(String(inv._id))) {
+          missingDocs.push({
+            transactionId: 'TXN-REC-' + Math.floor(100000 + Math.random() * 900000),
+            invoice: inv._id,
+            customer: inv.customer,
+            amount: inv.amountPaid || inv.totalAmount,
+            paymentMethod: 'Bank Transfer',
+            status: 'Completed',
+            approvalCode: 'AUTO_RECONCILED',
+            notes: `Reconciled transaction for paid invoice ${inv.invoiceNumber}`,
+            paidAt: inv.updatedAt || inv.createdAt || new Date(),
+          });
+        }
+      }
+
+      if (missingDocs.length > 0) {
+        await PaymentTransaction.insertMany(missingDocs, { ordered: false }).catch(() => {});
       }
     }
 
@@ -1443,7 +1457,8 @@ exports.getRefunds = async (req, res, next) => {
       .populate('customer', 'fullName email')
       .populate('payment', 'transactionId amount paymentMethod')
       .populate('invoice', 'invoiceNumber')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     res.status(200).json({ success: true, count: refunds.length, data: refunds });
   } catch (err) {
@@ -1471,7 +1486,8 @@ exports.getReceipts = async (req, res, next) => {
         ],
       })
       .populate('payment', 'transactionId gatewayReference cardLast4 paymentMethod amount createdAt paidAt status provider approvalCode')
-      .sort({ issuedAt: -1 });
+      .sort({ issuedAt: -1 })
+      .lean();
 
     res.status(200).json({ success: true, count: receipts.length, data: receipts });
   } catch (err) {

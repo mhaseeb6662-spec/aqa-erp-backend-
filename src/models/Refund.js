@@ -50,4 +50,10 @@ const refundSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+refundSchema.index({ createdAt: -1 });
+refundSchema.index({ payment: 1 });
+refundSchema.index({ invoice: 1 });
+refundSchema.index({ customer: 1, createdAt: -1 });
+refundSchema.index({ status: 1, processedAt: -1 });
+
 module.exports = mongoose.model('Refund', refundSchema);

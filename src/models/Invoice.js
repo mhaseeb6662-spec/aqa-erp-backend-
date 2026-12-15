@@ -155,5 +155,10 @@ const invoiceSchema = new mongoose.Schema(
 
 invoiceSchema.index({ customer: 1, student: 1, status: 1 });
 invoiceSchema.index({ branch: 1, status: 1 });
+invoiceSchema.index({ createdAt: -1 });
+invoiceSchema.index({ issuedDate: -1, createdAt: -1 });
+invoiceSchema.index({ status: 1, issuedDate: -1 });
+invoiceSchema.index({ student: 1, createdAt: -1 });
+invoiceSchema.index({ program: 1 });
 
 module.exports = mongoose.model('Invoice', invoiceSchema);

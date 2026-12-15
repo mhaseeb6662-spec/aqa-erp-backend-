@@ -10,7 +10,7 @@ const router = express.Router();
 
 router.use(protect);
 
-router.get('/', requirePermission(PERMISSIONS.ROLES_VIEW), roleController.getRoles);
+router.get('/', requirePermission(PERMISSIONS.ROLES_VIEW, PERMISSIONS.USERS_VIEW), roleController.getRoles);
 router.get('/permissions', requirePermission(PERMISSIONS.ROLES_VIEW), roleController.getPermissionCatalogue);
 router.get('/:id', requirePermission(PERMISSIONS.ROLES_VIEW), roleController.getRoleById);
 

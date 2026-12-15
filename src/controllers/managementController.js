@@ -248,7 +248,8 @@ const calcPercentChange = (current, previous) => {
 exports.getExecutiveOverview = async (req, res, next) => {
   try {
     const dates = parseDateFilters(req.query);
-    const branchFilter = req.query.branchId ? { branch: req.query.branchId } : {};
+    const branchObjId = toValidObjectId(req.query.branchId);
+    const branchFilter = branchObjId ? { branch: branchObjId } : {};
 
     const curDateMatch = (dates.current.start && dates.current.end) ? { createdAt: { $gte: dates.current.start, $lte: dates.current.end } } : {};
     const prevDateMatch = (dates.previous.start && dates.previous.end) ? { createdAt: { $gte: dates.previous.start, $lte: dates.previous.end } } : {};
@@ -320,10 +321,10 @@ exports.getExecutiveOverview = async (req, res, next) => {
       Schedule.countDocuments({ ...branchFilter, ...prevSessionMatch }),
       Schedule.countDocuments({ ...branchFilter, status: 'Completed', ...curSessionMatch }),
       // Fleet & Inventory & Safety
-      Vessel.find(),
+      Vessel.find().select('operationalStatus').lean(),
       Equipment.countDocuments({ availableQuantity: { $lt: 5 }, status: 'Active' }),
       Incident.countDocuments({ status: { $in: ['Open', 'Under Investigation'] } }),
-      ManagementAlert.find({ status: { $in: ['New', 'Acknowledged'] } }).sort({ createdAt: -1 }).limit(5)
+      ManagementAlert.find({ status: { $in: ['New', 'Acknowledged'] } }).sort({ createdAt: -1 }).limit(5).lean()
     ]);
 
     const currentCash = curPaidAgg[0]?.total || 0;
@@ -887,7 +888,8 @@ exports.getSalesAnalytics = async (req, res, next) => {
 exports.getOperationsAnalytics = async (req, res, next) => {
   try {
     const dates = parseDateFilters(req.query);
-    const branchFilter = req.query.branchId ? { branch: req.query.branchId } : {};
+    const branchObjId = toValidObjectId(req.query.branchId);
+    const branchFilter = branchObjId ? { branch: branchObjId } : {};
 
     const [
       schedules,
@@ -902,18 +904,20 @@ exports.getOperationsAnalytics = async (req, res, next) => {
         .populate('program', 'title category')
         .populate('branch', 'name')
         .populate('vessel', 'name registrationNumber capacity')
-        .sort({ startTime: 1 }),
+        .sort({ startTime: 1 })
+        .lean(),
 
       Schedule.aggregate([
         { $match: { ...branchFilter, startTime: { $gte: dates.current.start, $lte: dates.current.end } } },
         { $group: { _id: '$sessionType', count: { $sum: 1 }, completed: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } } } },
       ]),
 
-      Vessel.find().populate('branch', 'name'),
-      Equipment.find().populate('branch', 'name'),
+      Vessel.find().populate('branch', 'name').lean(),
+      Equipment.find().select('totalQuantity availableQuantity damagedQuantity').lean(),
       Incident.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } })
         .populate('reportedBy', 'fullName')
-        .sort({ createdAt: -1 }),
+        .sort({ createdAt: -1 })
+        .lean(),
 
       Schedule.aggregate([
         { $match: { ...branchFilter, startTime: { $gte: dates.current.start, $lte: dates.current.end } } },
@@ -1375,17 +1379,24 @@ exports.getManagementReports = async (req, res, next) => {
       Invoice.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } })
         .populate('customer', 'fullName email phone')
         .populate('program', 'title')
-        .populate('branch', 'name'),
-      PaymentTransaction.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } }),
-      Lead.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } }).populate('assignedTo', 'fullName'),
+        .populate('branch', 'name')
+        .lean(),
+      PaymentTransaction.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } })
+        .select('status amount createdAt')
+        .lean(),
+      Lead.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } })
+        .populate('assignedTo', 'fullName')
+        .lean(),
       Booking.find({ createdAt: { $gte: dates.current.start, $lte: dates.current.end } })
         .populate('student', 'fullName email')
         .populate('program', 'title')
-        .populate('branch', 'name'),
+        .populate('branch', 'name')
+        .lean(),
       Schedule.find({ startTime: { $gte: dates.current.start, $lte: dates.current.end } })
         .populate('instructor', 'fullName email')
-        .populate('branch', 'name'),
-      Vessel.find(),
+        .populate('branch', 'name')
+        .lean(),
+      Vessel.find().select('operationalStatus').lean(),
     ]);
 
     const totalRevenue = invoices.reduce((acc, i) => acc + (i.totalAmount || 0), 0);
@@ -1489,18 +1500,24 @@ exports.getAuditExplorer = async (req, res, next) => {
       filter.createdAt = { $gte: new Date(startDate), $lte: new Date(endDate) };
     }
 
-    const total = await Activity.countDocuments(filter);
-    const activities = await Activity.find(filter)
-      .populate('performedBy', 'fullName email role')
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(Number(limit));
+    const pageNum = Math.max(1, Number(page) || 1);
+    const limitNum = Math.min(100, Math.max(1, Number(limit) || 25));
+
+    const [total, activities] = await Promise.all([
+      Activity.countDocuments(filter),
+      Activity.find(filter)
+        .populate('performedBy', 'fullName email role')
+        .sort({ createdAt: -1 })
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .lean(),
+    ]);
 
     res.status(200).json({
       success: true,
       total,
-      page: Number(page),
-      pages: Math.ceil(total / limit),
+      page: pageNum,
+      pages: Math.ceil(total / limitNum),
       data: activities,
     });
   } catch (err) {

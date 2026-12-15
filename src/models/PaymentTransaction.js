@@ -113,5 +113,7 @@ const paymentTransactionSchema = new mongoose.Schema(
 paymentTransactionSchema.index({ customer: 1, invoice: 1, status: 1, paidAt: -1 });
 paymentTransactionSchema.index({ approvalCode: 1 });
 paymentTransactionSchema.index({ status: 1, paidAt: -1 });
+paymentTransactionSchema.index({ paidAt: -1, createdAt: -1 });
+paymentTransactionSchema.index({ invoice: 1, status: 1 });
 
 module.exports = mongoose.model('PaymentTransaction', paymentTransactionSchema);

@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Schedule = require('../models/Schedule');
 const AppError = require('../utils/appError');
 
@@ -45,7 +46,10 @@ exports.getSchedules = async (req, res, next) => {
       filter.$or = [{ student: req.query.studentId }, { participants: req.query.studentId }];
     }
 
-    if (req.query.branchId) {
+    if (req.query.branchId && req.query.branchId !== 'all') {
+      if (!mongoose.isValidObjectId(req.query.branchId)) {
+        return res.status(200).json({ success: true, count: 0, data: [] });
+      }
       filter.branch = req.query.branchId;
     }
 
@@ -59,7 +63,8 @@ exports.getSchedules = async (req, res, next) => {
       .populate('branch', 'name code city address')
       .populate('instructor', 'fullName email phone')
       .populate('vessel', 'name registrationNumber capacity')
-      .sort({ startTime: 1 });
+      .sort({ startTime: 1 })
+      .lean();
 
     res.status(200).json({
       success: true,

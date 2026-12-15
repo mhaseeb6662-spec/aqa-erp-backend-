@@ -118,7 +118,8 @@ exports.getLeads = catchAsync(async (req, res) => {
       .populate('assignedTo', 'fullName email')
       .sort(sortObj)
       .skip(skip)
-      .limit(limitNum),
+      .limit(limitNum)
+      .lean(),
     Lead.countDocuments(filter),
   ]);
 
@@ -192,7 +193,8 @@ exports.getPipeline = catchAsync(async (req, res) => {
 
   const leads = await Lead.find(filter)
     .populate('assignedTo', 'fullName email')
-    .sort(sortObj);
+    .sort(sortObj)
+    .lean();
 
   return sendResponse(res, 200, 'Pipeline fetched successfully.', leads);
 });

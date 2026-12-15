@@ -11,15 +11,20 @@ exports.getUserNotifications = async (req, res, next) => {
     const filter = { recipient: req.user.id };
     if (type && type !== 'all') filter.type = type;
 
-    const total = await Notification.countDocuments(filter);
-    const notifications = await Notification.find(filter)
-      .populate('sender', 'fullName avatarUrl')
-      .populate('student', 'fullName')
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(Number(limit));
+    const pageNum = Math.max(1, Number(page) || 1);
+    const limitNum = Math.min(100, Math.max(1, Number(limit) || 30));
 
-    const unreadCount = await Notification.countDocuments({ recipient: req.user.id, isRead: false });
+    const [total, notifications, unreadCount] = await Promise.all([
+      Notification.countDocuments(filter),
+      Notification.find(filter)
+        .populate('sender', 'fullName avatarUrl')
+        .populate('student', 'fullName')
+        .sort({ createdAt: -1 })
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .lean(),
+      Notification.countDocuments({ recipient: req.user.id, isRead: false }),
+    ]);
 
     res.status(200).json({
       success: true,
@@ -68,18 +73,24 @@ exports.getDeliveryLogs = async (req, res, next) => {
     if (status) filter.status = status;
     if (channel) filter.channels = channel;
 
-    const total = await Notification.countDocuments(filter);
-    const logs = await Notification.find(filter)
-      .populate('recipient', 'fullName email phone')
-      .sort({ createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(Number(limit));
+    const pageNum = Math.max(1, Number(page) || 1);
+    const limitNum = Math.min(100, Math.max(1, Number(limit) || 25));
+
+    const [total, logs] = await Promise.all([
+      Notification.countDocuments(filter),
+      Notification.find(filter)
+        .populate('recipient', 'fullName email phone')
+        .sort({ createdAt: -1 })
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .lean(),
+    ]);
 
     res.status(200).json({
       success: true,
       total,
-      page: Number(page),
-      pages: Math.ceil(total / limit),
+      page: pageNum,
+      pages: Math.ceil(total / limitNum),
       data: logs,
     });
   } catch (err) {

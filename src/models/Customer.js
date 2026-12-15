@@ -177,5 +177,8 @@ customerSchema.pre('save', function (next) {
 
 customerSchema.index({ fullName: 'text', phone: 'text', email: 'text' });
 customerSchema.index({ assignedTo: 1 });
+customerSchema.index({ convertedAt: -1, createdAt: -1 });
+customerSchema.index({ createdAt: -1 });
+customerSchema.index({ branch: 1 });
 
 module.exports = mongoose.model('Customer', customerSchema);
