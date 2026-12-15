@@ -32,16 +32,17 @@ const connectDB = async () => {
 
   mongoose.set('strictQuery', true);
 
+  const targetUri = config.mongoUri || FALLBACK_DIRECT_URI;
+  const isLocalUri = /127\.0\.0\.1|localhost/i.test(targetUri);
+
   const options = {
     serverSelectionTimeoutMS: 5000,
     socketTimeoutMS: 45000,
-    maxPoolSize: 25,
+    maxPoolSize: isLocalUri ? 40 : 25,
     minPoolSize: 5,
     maxIdleTimeMS: 30000,
-    compressors: ['zlib'],
+    ...(isLocalUri ? {} : { compressors: ['zlib'] }),
   };
-
-  const targetUri = config.mongoUri || FALLBACK_DIRECT_URI;
 
   connectionPromise = (async () => {
     try {
