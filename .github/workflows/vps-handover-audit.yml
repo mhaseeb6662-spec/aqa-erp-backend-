@@ -1,0 +1,119 @@
+name: VPS Handover Audit & Live DB Export
+
+on:
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect live VPS handover details and generate fresh live DB export
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: 187.127.219.118
+          username: root
+          password: ${{ secrets.VPS_PASSWORD || 'Acadmy@12345' }}
+          script: |
+            set -e
+            echo "=== 1. FRESH LIVE VPS DATABASE EXPORT ==="
+            mkdir -p /var/backups/mongodb
+            EXPORT_FILE="/var/backups/mongodb/live-app-export-$(date +%Y%m%d_%H%M%S).archive.gz"
+            mongodump --uri="mongodb://127.0.0.1:27017/app" --archive="$EXPORT_FILE" --gzip --quiet
+            ls -lh /var/backups/mongodb/
+
+            echo "=== 2. VPS .ENV CONFIG STATUS (SAFE SUMMARY - NO SECRETS PRINTED) ==="
+            python3 - << 'PYEOF'
+            safe_show_value = {
+                'NODE_ENV', 'PORT', 'CLIENT_URL', 'APP_PUBLIC_URL', 'FRONTEND_URL', 'BACKEND_PUBLIC_URL',
+                'SUPER_ADMIN_NAME', 'SUPER_ADMIN_EMAIL', 'PAYMENT_LINK_BASE_URL', 'PAYMENT_CURRENCY',
+                'PAYMENT_DEFAULT_PROVIDER', 'PAYMENT_PROVIDER', 'META_GRAPH_API_VERSION', 'META_AD_ACCOUNT_ID',
+                'META_PAGE_ID', 'META_APP_ID', 'WHATSAPP_PHONE_NUMBER_ID', 'SMTP_HOST', 'SMTP_PORT',
+                'SMTP_USER', 'EMAIL_FROM', 'ACCOUNTING_PROVIDER', 'ACCOUNTING_REDIRECT_URI',
+                'GOOGLE_CALENDAR_ID', 'GOOGLE_CALENDAR_REDIRECT_URI', 'TABBY_MERCHANT_CODE',
+                'TABBY_ENVIRONMENT', 'PAYTABS_PROFILE_ID', 'PAYTABS_REGION', 'TOTALPAY_CHECKOUT_HOST',
+                'TOTALPAY_OPERATION', 'TOTALPAY_CURRENCY', 'TOTALPAY_ENVIRONMENT', 'TOTALPAY_NOTIFICATION_URL'
+            }
+            with open('/var/www/aqua-erp/backend/.env', 'r') as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith('#') or '=' not in line:
+                        continue
+                    k, v = line.split('=', 1)
+                    if k == 'MONGO_URI':
+                        masked = v.split('@')[-1] if '@' in v else v
+                        print(f"{k}=SET ({masked})")
+                    elif k in safe_show_value:
+                        print(f"{k}={v if v else '(EMPTY)'}")
+                    else:
+                        print(f"{k}={'SET (len=' + str(len(v)) + ')' if v else '(EMPTY)'}")
+            PYEOF
+
+            echo "=== 3. SSH KEYS & SYSTEM INFO ==="
+            if [ -f /root/.ssh/authorized_keys ]; then
+              echo "authorized_keys count: $(wc -l < /root/.ssh/authorized_keys)"
+              ssh-keygen -lf /root/.ssh/authorized_keys 2>/dev/null || true
+            else
+              echo "No /root/.ssh/authorized_keys file"
+            fi
+            ls -la /root/.ssh/ 2>/dev/null || true
+
+            echo "=== 4. MONGODB LIVE ACCOUNTS & INTEGRATION STATUS ==="
+            cd /var/www/aqua-erp/backend
+            node -e "
+              require('dotenv').config();
+              const mongoose = require('mongoose');
+              (async () => {
+                await mongoose.connect(process.env.MONGO_URI);
+                const db = mongoose.connection.db;
+
+                const roles = await db.collection('roles').find({}).toArray();
+                const roleMap = Object.fromEntries(roles.map(r => [String(r._id), { name: r.name, slug: r.slug }]));
+
+                const allUsers = await db.collection('users').find({}, {
+                  projection: { fullName: 1, email: 1, phone: 1, role: 1, status: 1, isStudent: 1, createdAt: 1 }
+                }).toArray();
+
+                const countsByRole = {};
+                const nonStudents = [];
+                const testMatches = [];
+                const rxTest = /(test|demo|dev|dummy|fake|sample|temp|qa|mhaseeb|smartstack|aquafishing|admin|coach|digitalarab)/i;
+
+                for (const u of allUsers) {
+                  const r = roleMap[String(u.role)] || { name: 'Unknown', slug: 'unknown' };
+                  countsByRole[r.slug] = (countsByRole[r.slug] || 0) + 1;
+                  const row = { fullName: u.fullName, email: u.email, role: r.slug, status: u.status, createdAt: u.createdAt };
+                  if (r.slug !== 'student' && r.slug !== 'parent') {
+                    nonStudents.push(row);
+                  } else if (rxTest.test(u.fullName || '') || rxTest.test(u.email || '')) {
+                    testMatches.push(row);
+                  }
+                }
+
+                const intConfigs = await db.collection('integrationconfigs').find({}).toArray();
+                const safeConfigs = intConfigs.map(c => ({
+                  provider: c.provider,
+                  providerName: c.providerName,
+                  status: c.status,
+                  environment: c.environment,
+                  webhookUrl: c.webhookUrl,
+                  configMetadata: c.configMetadata,
+                }));
+
+                const pmConfigs = await db.collection('paymentmethodconfigs').find({}).toArray();
+                const safePms = pmConfigs.map(p => ({
+                  paymentMethodId: p.paymentMethodId,
+                  paymentMethodName: p.paymentMethodName,
+                  supportedBusinessMethod: p.supportedBusinessMethod,
+                  status: p.status,
+                }));
+
+                console.log('ROLE_COUNTS=' + JSON.stringify(countsByRole));
+                console.log('NON_STUDENT_USERS_COUNT=' + nonStudents.length);
+                console.log('NON_STUDENT_USERS=' + JSON.stringify(nonStudents.slice(0, 60)));
+                console.log('STUDENT_PARENT_TEST_MATCHES_COUNT=' + testMatches.length);
+                console.log('STUDENT_PARENT_TEST_MATCHES=' + JSON.stringify(testMatches.slice(0, 40)));
+                console.log('INTEGRATION_CONFIGS=' + JSON.stringify(safeConfigs));
+                console.log('PAYMENT_METHOD_CONFIGS=' + JSON.stringify(safePms));
+                await mongoose.disconnect();
+              })();
+            "
